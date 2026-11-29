@@ -252,12 +252,23 @@ type world struct {
 	clock *clock
 	live  *fakeLive
 	pool  int // the pool size lifecycle asks for
+	base  fsys.FS
+	jmax  int
 }
 
-func newWorld(t *testing.T) *world {
+func newWorld(t *testing.T) *world { return newWorldOn(t, nil, 50) }
+
+// newWorldOn is a world whose state goes through base (nil: the real file
+// system in a temp dir) with a journal bound of jmax.
+func newWorldOn(t *testing.T, base fsys.FS, jmax int) *world {
 	t.Helper()
-	w := &world{t: t, dir: t.TempDir(), b: newBackend(), f: newForge(),
-		clock: &clock{t: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}, live: &fakeLive{}, pool: 2}
+	dir := "/state"
+	if base == nil {
+		dir = t.TempDir()
+	}
+	w := &world{t: t, dir: dir, b: newBackend(), f: newForge(),
+		clock: &clock{t: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}, live: &fakeLive{}, pool: 2,
+		base: base, jmax: jmax}
 	if _, err := Init(w.dir, w.opts(ownerA, nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +276,10 @@ func newWorld(t *testing.T) *world {
 }
 
 func (w *world) opts(self Owner, fs fsys.FS) Options {
-	return Options{FS: fs, Self: self, Now: w.clock.now, JournalMax: 50}
+	if fs == nil {
+		fs = w.base
+	}
+	return Options{FS: fs, Self: self, Now: w.clock.now, JournalMax: w.jmax}
 }
 
 func (w *world) open(self Owner, fs fsys.FS) *Ledger {
@@ -343,20 +357,28 @@ func (w *world) lifecycle(ctx context.Context, l *Ledger, stop int) (id string, 
 // jobs whose runner went away.
 func (w *world) recoverAll(ctx context.Context, l *Ledger) {
 	w.t.Helper()
+	if err := w.tryRecoverAll(ctx, l); err != nil {
+		w.t.Fatalf("recover: %v", err)
+	}
+}
+
+// tryRecoverAll is recoverAll for a process that may die on the way.
+func (w *world) tryRecoverAll(ctx context.Context, l *Ledger) error {
 	for range 4 {
 		if _, err := l.Recover(ctx, w.live, w.settlers()); err != nil {
-			w.t.Fatalf("recover: %v", err)
+			return err
 		}
 		left, err := l.Attempts()
 		if err != nil {
-			w.t.Fatal(err)
+			return err
 		}
 		if len(left) == 0 {
-			return
+			return nil
 		}
 		w.f.failLostJobs()
 		w.clock.advance(time.Hour)
 	}
+	return nil
 }
 
 // clean asserts that nothing is lost track of and nothing foreign was touched.

@@ -97,17 +97,22 @@ func journalBytes(entries []Entry) []byte {
 // journal holds twice its bound it is rewritten with the newest lines only.
 // Called under the ledger's lock.
 func (l *Ledger) appendJournal(e Entry) error {
-	entries, _, raw, err := l.readJournal()
+	entries, skipped, raw, err := l.readJournal()
 	if err != nil {
 		return err
 	}
+	path := l.path(journalName)
 	for _, o := range entries {
 		if o.Attempt == e.Attempt {
-			return nil
+			// The line may be in the page cache only, from a crash between its
+			// write and its sync. Make it durable before the ledger entry it
+			// stands for is deleted.
+			return syncFile(l.fs, path)
 		}
 	}
-	path := l.path(journalName)
-	if len(raw) == 0 || len(entries)+1 > 2*l.jmax {
+	// Damaged lines count toward the bound: a crash at every append would
+	// otherwise grow the file without end.
+	if len(raw) == 0 || len(entries)+skipped+1 > 2*l.jmax {
 		keep := append(entries, e)
 		if len(keep) > l.jmax {
 			keep = keep[len(keep)-l.jmax:]
@@ -129,6 +134,21 @@ func (l *Ledger) appendJournal(e Entry) error {
 	if _, err := f.Write(line); err != nil {
 		f.Close()
 		return fmt.Errorf("journal: writing: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("journal: syncing: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("journal: closing: %w", err)
+	}
+	return nil
+}
+
+func syncFile(fs fsys.FS, path string) error {
+	f, err := fs.Append(path)
+	if err != nil {
+		return fmt.Errorf("journal: opening: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()

@@ -822,6 +822,159 @@ func TestBeginWriteErrorInLiveProcess(t *testing.T) {
 	}
 }
 
+// Every append torn by a crash: the journal stays bounded.
+func TestJournalBoundedUnderTornAppends(t *testing.T) {
+	w := newWorld(t)
+	l, err := Open(w.dir, Options{Self: ownerA, Now: w.clock.now, JournalMax: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(w.dir, journalName)
+	for range 40 {
+		if _, err := w.lifecycle(ctx, l, 0); err != nil {
+			t.Fatal(err)
+		}
+		f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		f.WriteString(`{"attempt":"torn` + "\n")
+		f.Close()
+	}
+	raw, _ := os.ReadFile(path)
+	if lines := strings.Count(string(raw), "\n"); lines > 2*3+2 {
+		t.Fatalf("journal grew to %d lines", lines)
+	}
+}
+
+var ownerC = ProcessOwner(1003, "300.000003")
+
+// Power loss: a disk keeps only what was synced, under the names a directory
+// sync made durable. Process A dies at every file operation of a lifecycle,
+// and then: power is lost at once and B recovers; or B recovers (trusting the
+// page cache) and power is lost after; or power is lost, B dies at every
+// operation of its recovery, power is lost again, and C recovers. Each with no
+// journal yet, with one, and at its rotation.
+func TestPowerLossAtEveryWrite(t *testing.T) {
+	journals := []struct {
+		name          string
+		preload, jmax int
+	}{{"new-journal", 0, 50}, {"existing-journal", 2, 50}, {"rotating-journal", 4, 2}}
+	cases := 0
+	for _, j := range journals {
+		for _, after := range []bool{false, true} {
+			for n := 1; ; n++ {
+				if !powerLossCase(t, j.preload, j.jmax, n, after, lossNow, 0) {
+					break
+				}
+				powerLossCase(t, j.preload, j.jmax, n, after, lossAfterB, 0)
+				cases += 2
+				for m := 1; powerLossCase(t, j.preload, j.jmax, n, after, bCrashes, m); m++ {
+					cases++
+				}
+			}
+		}
+	}
+	if cases < 500 {
+		t.Fatalf("only %d cases: the loops tested little", cases)
+	}
+	t.Logf("%d power-loss cases", cases)
+}
+
+const (
+	lossNow = iota
+	lossAfterB
+	bCrashes
+)
+
+// powerLossCase runs one case. It returns false when the fault it was asked
+// for (A's at aFault, or with bCrashes B's at bFault) wasn't reached.
+func powerLossCase(t *testing.T, preload, jmax, aFault int, after bool, mode, bFault int) bool {
+	t.Helper()
+	mem := fsystest.NewMem()
+	w := newWorldOn(t, mem, jmax)
+	pre := w.open(ownerC, nil)
+	for range preload {
+		if _, err := w.lifecycle(ctx, pre, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := fmt.Sprintf("preload-%d-jmax-%d/a-op-%d-after-%v/mode-%d/b-op-%d", preload, jmax, aFault, after, mode, bFault)
+	afs := &fsystest.Faulty{FS: mem, FailAt: aFault, After: after}
+	if _, err := w.lifecycle(ctx, w.open(ownerA, afs), 0); !afs.Crashed() {
+		if err != nil {
+			t.Fatalf("%s: A failed without a fault: %v", name, err)
+		}
+		return false
+	}
+	w.live.kill(ownerA)
+	w.t = t
+	switch mode {
+	case lossNow:
+		mem.PowerLoss()
+		w.recoverAll(ctx, w.open(ownerB, nil))
+		w.checkAfterLoss(name, preload, nil)
+	case lossAfterB:
+		lb := w.open(ownerB, nil)
+		seen, err := lb.Attempts()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		w.recoverAll(ctx, lb)
+		mem.PowerLoss()
+		w.checkAfterLoss(name, preload, seen)
+	case bCrashes:
+		mem.PowerLoss()
+		bfs := &fsystest.Faulty{FS: mem, FailAt: bFault}
+		lb, err := Open(w.dir, w.opts(ownerB, bfs))
+		if err == nil {
+			err = w.tryRecoverAll(ctx, lb)
+		}
+		if !bfs.Crashed() {
+			if err != nil {
+				t.Fatalf("%s: B failed without a fault: %v", name, err)
+			}
+			return false
+		}
+		w.live.kill(ownerB)
+		mem.PowerLoss()
+		w.recoverAll(ctx, w.open(ownerC, nil))
+		w.checkAfterLoss(name, preload, nil)
+	}
+	return true
+}
+
+// checkAfterLoss reopens and checks that nothing is lost track of, that the
+// journal has no line twice, and that every attempt in finished (settled
+// before the power went) kept its line.
+func (w *world) checkAfterLoss(name string, preload int, finished []Attempt) {
+	w.t.Helper()
+	l, err := Open(w.dir, w.opts(ownerC, nil))
+	if err != nil {
+		w.t.Fatalf("%s: %v", name, err)
+	}
+	// Power lost after a recovery can bring back an entry whose removal wasn't
+	// synced yet: an earlier state, which owes no less than the later one. A
+	// further recovery must leave nothing behind.
+	if err := w.tryRecoverAll(ctx, l); err != nil {
+		w.t.Fatalf("%s: recover after the loss: %v", name, err)
+	}
+	w.clean(l)
+	h, _, err := l.History(100)
+	if err != nil {
+		w.t.Fatalf("%s: %v", name, err)
+	}
+	seen := map[string]bool{}
+	for _, e := range h {
+		if seen[e.Attempt] {
+			w.t.Fatalf("%s: journal line twice for %s", name, e.Attempt)
+		}
+		seen[e.Attempt] = true
+	}
+	for _, a := range finished {
+		if !seen[a.ID] && w.jmax > preload {
+			w.t.Fatalf("%s: attempt %s settled, then its journal line lost with the power", name, a.ID)
+		}
+	}
+}
+
 func mustOne(t *testing.T, l *Ledger) Attempt {
 	t.Helper()
 	all, err := l.Attempts()
