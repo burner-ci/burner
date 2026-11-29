@@ -71,7 +71,24 @@ type Ledger struct {
 	createTimeout, registerTimeout time.Duration
 
 	mu      sync.Mutex
-	orphans map[string]bool // attempts whose Begin failed in this process
+	orphans map[string]bool        // attempts whose Begin failed in this process
+	working map[string]*sync.Mutex // one per attempt this process settles
+}
+
+// workLock returns the in-process lock of one attempt's cleanup: Settle and
+// GiveUp wait for it, Recover skips an attempt whose lock is taken.
+func (l *Ledger) workLock(id string) *sync.Mutex {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.working == nil {
+		l.working = map[string]*sync.Mutex{}
+	}
+	m := l.working[id]
+	if m == nil {
+		m = &sync.Mutex{}
+		l.working[id] = m
+	}
+	return m
 }
 
 func newLedger(dir string, o Options) (*Ledger, error) {
@@ -115,9 +132,16 @@ func Init(dir string, o Options) (*Ledger, error) {
 		}
 		// A journal means a ledger was kept here: the file was lost, not
 		// never made. Starting an empty one would forget what it held.
-		if _, jerr := l.fs.ReadFile(l.path(journalName)); jerr == nil {
+		_, jerr := l.fs.ReadFile(l.path(journalName))
+		switch {
+		case jerr == nil:
 			return &UnreadableError{Path: l.path(fileName), Err: ErrNoLedger,
 				Reason: "it is missing, but the journal next to it shows a ledger was kept here"}
+		case !errors.Is(jerr, fs.ErrNotExist):
+			// Only a journal known not to exist says this is a first start.
+			return &UnreadableError{Path: l.path(fileName), Err: jerr,
+				Reason: "it is missing, and the journal next to it can't be read to tell whether one was kept " +
+					"here (" + jerr.Error() + ")"}
 		}
 		return l.write(&state{})
 	})
@@ -367,6 +391,40 @@ func (l *Ledger) Created(id, instanceID string) (Attempt, error) {
 			return fmt.Errorf("%w: instance is %s", ErrStep, a.Instance)
 		}
 		a.Instance, a.InstanceID = InstanceCreated, instanceID
+		return nil
+	})
+}
+
+// CreateFailed records that the backend refused the create outright and made
+// nothing: the instance is struck at once and the lease freed, without waiting
+// out the create timeout. Only for a refusal the backend states (an error it
+// returns before doing anything); never for a timeout, a lost connection or an
+// answer that didn't come, which stay owed and are settled by asking. The
+// attempt is then settled like any other.
+func (l *Ledger) CreateFailed(id, reason string) (Attempt, error) {
+	return l.mine(id, func(a *Attempt) error {
+		if a.Instance != InstancePending || a.Settling {
+			return fmt.Errorf("%w: instance is %s", ErrStep, a.Instance)
+		}
+		a.Instance, a.Settling = InstanceGone, true
+		if a.Outcome == "" {
+			a.Outcome = "create refused: " + reason
+		}
+		return nil
+	})
+}
+
+// RunnerRefused is CreateFailed for the runner: the forge refused to register
+// it and registered nothing. The same limits apply.
+func (l *Ledger) RunnerRefused(id, reason string) (Attempt, error) {
+	return l.mine(id, func(a *Attempt) error {
+		if a.Runner != RunnerPending || a.Settling {
+			return fmt.Errorf("%w: runner is %s", ErrStep, a.Runner)
+		}
+		a.Runner, a.Settling = RunnerGone, true
+		if a.Outcome == "" {
+			a.Outcome = "runner refused: " + reason
+		}
 		return nil
 	})
 }

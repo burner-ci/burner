@@ -1096,6 +1096,127 @@ func TestInitRefusesALostLedger(t *testing.T) {
 	}
 }
 
+// A create the backend refused outright frees the lease at once; a runner the
+// forge refused stops counting at once. A lost answer still waits.
+func TestRefusedOutright(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	a, err := l.Begin(spec, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.CreateFailed(a.ID, "no space for the clone"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := l.PoolUsage(spec.Pool); n != 0 {
+		t.Fatalf("a refused create still holds its lease: %d", n)
+	}
+	if done, err := l.Settle(ctx, a.ID, "", w.settlers()); !done || err != nil {
+		t.Fatalf("%v %v", done, err)
+	}
+	if w.b.finds != 0 {
+		t.Fatal("the backend was asked about an instance it said it never made")
+	}
+	w.clean(l)
+	if h, _, _ := l.History(1); !strings.Contains(h[0].Outcome, "no space") {
+		t.Fatalf("%+v", h)
+	}
+
+	w.pool = 5
+	if _, err := w.lifecycle(ctx, l, 4); err != nil { // runner requested
+		t.Fatal(err)
+	}
+	b := mustOne(t, l)
+	if _, err := l.RunnerRefused(b.ID, "repo has too many runners"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := l.Supply(b.Forge, b.Repo, b.Queue); n != 0 {
+		t.Fatalf("a refused runner still counts: %d", n)
+	}
+	if done, _ := l.Settle(ctx, b.ID, "", w.settlers()); !done {
+		t.Fatal("not settled")
+	}
+	w.clean(l)
+	// Not after the step: a created instance can't be "refused".
+	c, _ := l.Begin(spec, 5)
+	l.Created(c.ID, "i-x")
+	if _, err := l.CreateFailed(c.ID, "x"); !errors.Is(err, ErrStep) {
+		t.Fatalf("refused after created: %v", err)
+	}
+}
+
+// Settle and Recover of one process on the same attempt at once: one does the
+// work, neither reports a failure that isn't one.
+func TestSettleAndRecoverAtOnce(t *testing.T) {
+	for round := range 50 {
+		w := newWorld(t)
+		l := w.open(ownerA, nil)
+		if _, err := w.lifecycle(ctx, l, 9); err != nil {
+			t.Fatal(err)
+		}
+		a := mustOne(t, l)
+		l.mine(a.ID, func(x *Attempt) error { x.Settling = true; return nil }) // due for Recover too
+		var wg sync.WaitGroup
+		var sDone bool
+		var sErr, rErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); sDone, sErr = l.Settle(ctx, a.ID, "", w.settlers()) }()
+		go func() { defer wg.Done(); _, rErr = l.Recover(ctx, w.live, w.settlers()) }()
+		wg.Wait()
+		if !sDone || sErr != nil || rErr != nil {
+			t.Fatalf("round %d: settle %v %v, recover %v", round, sDone, sErr, rErr)
+		}
+		w.clean(l)
+		if len(w.b.destroys) != 1 {
+			t.Fatalf("round %d: destroyed %d times", round, len(w.b.destroys))
+		}
+	}
+}
+
+// A lookup asked before the create timeout and answered after it is not final.
+func TestLookupStraddlingTheTimeout(t *testing.T) {
+	w := newWorld(t)
+	la := w.open(ownerA, nil)
+	a, _ := la.Begin(spec, 1)
+	w.live.kill(ownerA)
+	lb := w.open(ownerB, nil)
+	w.clock.advance(DefaultCreateTimeout - time.Second)
+	w.b.onFind = func() { w.clock.advance(time.Minute) } // the answer comes after the deadline
+	rep, err := lb.Recover(ctx, w.live, w.settlers())
+	if err != nil || rep.Finished != 0 {
+		t.Fatalf("a lookup asked before the deadline was taken as final: %+v %v", rep, err)
+	}
+	w.b.onFind = nil
+	w.b.Create(a.Handle) // it landed meanwhile
+	w.clock.advance(time.Minute)
+	w.recoverAll(ctx, lb)
+	w.clean(lb)
+	if len(w.b.destroys) != 1 {
+		t.Fatal("the late instance wasn't destroyed")
+	}
+}
+
+// Init where the ledger is gone and the journal can't be read: it stops.
+func TestInitWithUnreadableJournal(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	w.lifecycle(ctx, l, 0)
+	os.Remove(filepath.Join(w.dir, fileName))
+	jp := filepath.Join(w.dir, journalName)
+	os.Chmod(jp, 0)
+	defer os.Chmod(jp, 0o600)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	var ue *UnreadableError
+	if _, err := Init(w.dir, w.opts(ownerA, nil)); !errors.As(err, &ue) {
+		t.Fatalf("init with an unreadable journal: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.dir, fileName)); err == nil {
+		t.Fatal("an empty ledger was started")
+	}
+}
+
 func mustOne(t *testing.T, l *Ledger) Attempt {
 	t.Helper()
 	all, err := l.Attempts()

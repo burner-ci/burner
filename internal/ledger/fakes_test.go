@@ -27,6 +27,7 @@ type fakeBackend struct {
 	lose      string // "exists" or "absent": the next Create's answer is lost
 	noDelete  int    // the next n Destroys fail; -1 always
 	finds     int
+	onFind    func() // runs while Find is answering, outside the lock
 	destroys  []string
 	violation string
 }
@@ -60,9 +61,13 @@ func (b *fakeBackend) Create(handle string) (string, error) {
 
 func (b *fakeBackend) Find(_ context.Context, handle string) (bool, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.finds++
 	_, ok := b.inst[handle]
+	hook := b.onFind
+	b.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return ok, nil
 }
 
