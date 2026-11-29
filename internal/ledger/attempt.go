@@ -63,6 +63,7 @@ type Attempt struct {
 	Instance   InstanceState `json:"instance"`
 
 	RunnerName string      `json:"runner_name,omitzero"`
+	Requested  time.Time   `json:"requested,omitzero"` // when the forge was asked for the runner
 	RunnerID   int64       `json:"runner_id,omitzero"`
 	Runner     RunnerState `json:"runner"`
 
@@ -94,18 +95,20 @@ func (a Attempt) OwesRunner() bool { return a.Runner == RunnerPending || a.Runne
 // may still exist.
 func (a Attempt) HoldsLease() bool { return a.OwesInstance() }
 
-// Supplies says whether the attempt counts against its queue's demand: it is
-// starting, waiting for a job or running one, or its job may still be counted by
-// the forge (it took one, and neither the job's end nor the runner's removal is
-// known).
+// Supplies says whether the attempt counts against its queue's demand, which
+// the forge reports with running jobs included. It counts while it is starting,
+// and for as long as its runner may exist and its job isn't known to have
+// ended: a runner still registered can take a job or have one, whether or not
+// cleanup has begun and whether or not its instance is gone.
 func (a Attempt) Supplies() bool {
-	if a.JobEnded || a.Runner == RunnerGone {
+	switch {
+	case a.JobEnded || a.Runner == RunnerGone:
 		return false
+	case a.Runner == RunnerNone:
+		return !a.Settling && a.Instance != InstanceGone
+	default:
+		return true
 	}
-	if a.Runner == RunnerNone && a.Instance == InstanceGone {
-		return false
-	}
-	return !a.Settling || a.Phase == PhaseRunning
 }
 
 var (
@@ -137,6 +140,9 @@ func (a Attempt) check() error {
 	}
 	if a.Runner != RunnerNone && a.RunnerName == "" {
 		return fmt.Errorf("attempt %s: runner %s without a name", a.ID, a.Runner)
+	}
+	if a.Runner != RunnerNone && a.Requested.IsZero() {
+		return fmt.Errorf("attempt %s: runner %s without the time it was asked for", a.ID, a.Runner)
 	}
 	if a.Runner == RunnerRegistered && a.RunnerID == 0 {
 		return fmt.Errorf("attempt %s: registered runner without an ID", a.ID)

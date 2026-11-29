@@ -22,9 +22,13 @@ type Instances interface {
 type Runners interface {
 	// FindRunner looks for a runner of repo by its exact name.
 	FindRunner(ctx context.Context, repo, name string) (id int64, found bool, err error)
-	// RemoveRunner removes a runner registration. Gone already is success.
+	// RemoveRunner removes a runner registration. Gone already is success. A
+	// runner that has a job is not removed, and the error wraps ErrRunnerBusy.
 	RemoveRunner(ctx context.Context, repo string, id int64) error
 }
+
+// ErrRunnerBusy is wrapped by a forge's RemoveRunner when the runner has a job.
+var ErrRunnerBusy = errors.New("the runner has a job")
 
 // Settlers give settling a backend by its name and a forge by its name. They
 // are looked up from the entry alone: a repo, an environment or a backend taken
@@ -44,11 +48,40 @@ func Backoff(tries int) time.Duration {
 	return min(d, 10*time.Minute)
 }
 
+// storeError is a failure of the ledger or the journal itself, as opposed to a
+// backend or a forge that didn't do what was asked. Recover returns these.
+type storeError struct{ err error }
+
+func (e *storeError) Error() string { return e.err.Error() }
+func (e *storeError) Unwrap() error { return e.err }
+
+func store(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &storeError{err}
+}
+
+// waitError is a lookup that found nothing while the thing looked for may
+// still be on its way: asked again at until, not struck.
+type waitError struct {
+	what  string
+	until time.Time
+}
+
+func (e *waitError) Error() string {
+	return fmt.Sprintf("%s not found yet; a request for it may still be under way, so it is asked for again at %s",
+		e.what, e.until.Format(time.RFC3339))
+}
+
 // Settle ends one of this Ledger's attempts: no more lifecycle steps, the
 // instance destroyed, the runner removed, each struck when it is known to be
 // done, and the entry moved to the journal when both are. outcome is kept for
 // the journal unless the forge already gave one. done is false while something
 // is still owed; the attempt then keeps its lease and is tried again by Recover.
+//
+// Settle destroys the instance first, which ends a job under way. To give up on
+// a runner that may be taking a job at that moment, use GiveUp.
 func (l *Ledger) Settle(ctx context.Context, id, outcome string, s Settlers) (done bool, err error) {
 	a, err := l.mine(id, func(a *Attempt) error {
 		a.Settling = true
@@ -57,37 +90,125 @@ func (l *Ledger) Settle(ctx context.Context, id, outcome string, s Settlers) (do
 		}
 		return nil
 	})
+	if errors.Is(err, ErrNotFound) {
+		return l.finishedAlready(id, err)
+	}
 	if err != nil {
 		return false, err
 	}
 	return l.settle(ctx, a, s)
 }
 
+// finishedAlready turns "no such attempt" into success when the journal shows
+// the attempt was settled (by a Recover that ran meanwhile, say).
+func (l *Ledger) finishedAlready(id string, notFound error) (bool, error) {
+	var done bool
+	err := l.locked(func() error {
+		entries, _, _, err := l.readJournal()
+		done = slices.ContainsFunc(entries, func(e Entry) bool { return e.Attempt == id })
+		return err
+	})
+	if err != nil {
+		return false, store(err)
+	}
+	if done {
+		return true, nil
+	}
+	return false, notFound
+}
+
+// GiveUp ends an attempt whose runner got no job in time, without ending a job
+// it may take at that moment. The runner is removed first. When the forge says
+// the runner has a job, the job wins: the attempt is marked running, nothing is
+// destroyed, and tookJob is true. When the runner can't be removed for another
+// reason, nothing is destroyed either and the error says why; GiveUp may be
+// called again. Once the runner is gone, the attempt is settled as by Settle.
+func (l *Ledger) GiveUp(ctx context.Context, id, outcome string, s Settlers) (tookJob, done bool, err error) {
+	a, err := l.Get(id)
+	if err != nil {
+		return false, false, err
+	}
+	if a.Owner != l.self {
+		return false, false, fmt.Errorf("%w (%s)", ErrNotOwner, a.Owner)
+	}
+	if a.Settling {
+		return false, false, fmt.Errorf("%w: attempt %s is already being settled", ErrStep, id)
+	}
+	if a.OwesRunner() {
+		err := l.settleRunner(ctx, a, s)
+		if errors.Is(err, ErrRunnerBusy) {
+			_, merr := l.mine(id, func(x *Attempt) error {
+				if x.Phase != PhaseRunning {
+					x.Phase, x.Running = PhaseRunning, l.now().UTC()
+				}
+				return nil
+			})
+			return true, false, merr
+		}
+		if err != nil {
+			return false, false, err
+		}
+	}
+	done, err = l.Settle(ctx, id, outcome, s)
+	return false, done, err
+}
+
 func (l *Ledger) settle(ctx context.Context, a Attempt, s Settlers) (bool, error) {
 	var errs []error
-	if a.OwesInstance() {
-		if err := l.settleInstance(ctx, a, s); err != nil {
-			errs = append(errs, err)
+	var wait time.Time
+	failed := false // something failed, beyond waiting for a late answer
+	collect := func(err error) {
+		if err == nil {
+			return
 		}
+		errs = append(errs, err)
+		var w *waitError
+		if errors.As(err, &w) {
+			if wait.IsZero() || w.until.Before(wait) {
+				wait = w.until
+			}
+		} else {
+			failed = true
+		}
+	}
+	if a.OwesInstance() {
+		collect(l.settleInstance(ctx, a, s))
 	}
 	// The runner is removed even when the instance couldn't be destroyed: an
 	// idle runner that can't be removed could otherwise still take a job.
 	if a.OwesRunner() {
-		if err := l.settleRunner(ctx, a, s); err != nil {
-			errs = append(errs, err)
-		}
+		collect(l.settleRunner(ctx, a, s))
 	}
 	if err := errors.Join(errs...); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// Settled by another call meanwhile.
+			if done, ferr := l.finishedAlready(a.ID, err); done || ferr != nil {
+				return done, ferr
+			}
+		}
 		now := l.now().UTC()
 		_, rerr := l.mine(a.ID, func(x *Attempt) error {
-			x.Tries++
-			x.LastError = err.Error()
-			x.NextTry = now.Add(Backoff(x.Tries))
+			next := wait
+			if failed {
+				x.Tries++
+				if b := now.Add(Backoff(x.Tries)); next.IsZero() || b.Before(next) {
+					next = b
+				}
+			}
+			x.LastError, x.NextTry = err.Error(), next
 			return nil
 		})
-		return false, errors.Join(err, rerr)
+		return false, errors.Join(err, store(rerr))
 	}
-	return l.finish(a.ID)
+	done, err := l.finish(a.ID)
+	if err != nil {
+		_, rerr := l.mine(a.ID, func(x *Attempt) error {
+			x.LastError, x.NextTry = "moving it to the journal: "+err.Error(), l.now().UTC().Add(Backoff(1))
+			return nil
+		})
+		return false, errors.Join(store(err), store(rerr))
+	}
+	return done, nil
 }
 
 func (l *Ledger) settleInstance(ctx context.Context, a Attempt, s Settlers) error {
@@ -104,13 +225,19 @@ func (l *Ledger) settleInstance(ctx context.Context, a Attempt, s Settlers) erro
 			return fmt.Errorf("instance %s: looking for it: %w", a.Handle, err)
 		}
 		if !exists {
-			return l.struck(a.ID, func(x *Attempt) { x.Instance = InstanceGone })
+			// A create may still be under way (a clone whose caller died, an
+			// answer that was lost while the backend went on). Absent is final
+			// only once a create begun at Begin can no longer be running.
+			if until := a.Began.Add(l.createTimeout); l.now().Before(until) {
+				return &waitError{what: "instance " + a.Handle, until: until}
+			}
+			return store(l.struck(a.ID, func(x *Attempt) { x.Instance = InstanceGone }))
 		}
 	}
 	if err := inst.Destroy(ctx, a.Handle, a.InstanceID); err != nil {
 		return fmt.Errorf("instance %s: destroying it: %w", a.Handle, err)
 	}
-	return l.struck(a.ID, func(x *Attempt) { x.Instance = InstanceGone })
+	return store(l.struck(a.ID, func(x *Attempt) { x.Instance = InstanceGone }))
 }
 
 func (l *Ledger) settleRunner(ctx context.Context, a Attempt, s Settlers) error {
@@ -128,14 +255,17 @@ func (l *Ledger) settleRunner(ctx context.Context, a Attempt, s Settlers) error 
 			return fmt.Errorf("runner %s: looking for it: %w", a.RunnerName, err)
 		}
 		if !found {
-			return l.struck(a.ID, func(x *Attempt) { x.Runner = RunnerGone })
+			if until := a.Requested.Add(l.registerTimeout); l.now().Before(until) {
+				return &waitError{what: "runner " + a.RunnerName, until: until}
+			}
+			return store(l.struck(a.ID, func(x *Attempt) { x.Runner = RunnerGone }))
 		}
 		id = rid
 	}
 	if err := r.RemoveRunner(ctx, a.Repo, id); err != nil {
 		return fmt.Errorf("runner %s: removing it: %w", a.RunnerName, err)
 	}
-	return l.struck(a.ID, func(x *Attempt) { x.Runner, x.RunnerID = RunnerGone, id })
+	return store(l.struck(a.ID, func(x *Attempt) { x.Runner, x.RunnerID = RunnerGone, id }))
 }
 
 func (l *Ledger) struck(id string, fn func(a *Attempt)) error {
@@ -167,17 +297,30 @@ func (l *Ledger) finish(id string) (bool, error) {
 	return err == nil, err
 }
 
+// Unknown is an owner whose life couldn't be told: its attempts are left
+// alone, and keep their leases, until it can be.
+type Unknown struct {
+	Owner    Owner
+	Err      string
+	Attempts int
+}
+
 // Report is what one Recover did.
 type Report struct {
 	Adopted  int       // attempts of dead owners taken over
 	Finished int       // attempts settled and moved to the journal
 	Owed     []Attempt // this Ledger's attempts still owing something after it
+	Unknown  []Unknown // owners that couldn't be asked about
 }
 
 // Recover takes over the attempts of owners that are known to have ended, and
 // settles every attempt of this Ledger that is being settled and is due. An
-// owner whose life can't be told is left alone, as is every live one. It is
-// safe to run from several processes at once: an attempt is taken over by one.
+// owner whose life can't be told is left alone, and reported, as is every live
+// one. It is safe to run from several processes at once: an attempt is taken
+// over by one.
+//
+// A backend or forge that fails leaves its attempt owed, with LastError and
+// NextTry; that isn't Recover's error. The ledger or the journal failing is.
 func (l *Ledger) Recover(ctx context.Context, live Liveness, s Settlers) (Report, error) {
 	var rep Report
 	all, err := l.Attempts()
@@ -185,15 +328,19 @@ func (l *Ledger) Recover(ctx context.Context, live Liveness, s Settlers) (Report
 		return rep, err
 	}
 	dead := map[Owner]bool{}
-	checked := map[Owner]bool{}
+	checked := map[Owner]int{}
 	for _, a := range all {
-		if a.Owner == l.self || checked[a.Owner] {
-			continue
+		if a.Owner != l.self {
+			checked[a.Owner]++
 		}
-		checked[a.Owner] = true
-		alive, err := live.Alive(ctx, a.Owner)
-		if err == nil && !alive {
-			dead[a.Owner] = true
+	}
+	for o, n := range checked {
+		alive, err := live.Alive(ctx, o)
+		switch {
+		case err != nil:
+			rep.Unknown = append(rep.Unknown, Unknown{Owner: o, Err: err.Error(), Attempts: n})
+		case !alive:
+			dead[o] = true
 		}
 	}
 	if len(dead) > 0 {
@@ -223,9 +370,8 @@ func (l *Ledger) Recover(ctx context.Context, live Liveness, s Settlers) (Report
 	if err != nil {
 		return rep, err
 	}
-	// Cleanup errors go into the entries (LastError) and into Owed, not into
-	// Recover's error, which is for the ledger itself failing.
 	now := l.now()
+	var serrs []error
 	for _, a := range all {
 		if a.Owner != l.self || !a.Settling || now.Before(a.NextTry) {
 			continue
@@ -234,18 +380,23 @@ func (l *Ledger) Recover(ctx context.Context, live Liveness, s Settlers) (Report
 		if done {
 			rep.Finished++
 		}
-		if ue := (*UnreadableError)(nil); errors.As(err, &ue) {
+		var ue *UnreadableError
+		if errors.As(err, &ue) {
 			return rep, err
+		}
+		var se *storeError
+		if errors.As(err, &se) {
+			serrs = append(serrs, se)
 		}
 	}
 	all, err = l.Attempts()
 	if err != nil {
-		return rep, err
+		return rep, errors.Join(append(serrs, err)...)
 	}
 	for _, a := range all {
 		if a.Owner == l.self && a.Settling {
 			rep.Owed = append(rep.Owed, a)
 		}
 	}
-	return rep, nil
+	return rep, errors.Join(serrs...)
 }

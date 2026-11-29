@@ -45,7 +45,19 @@ type Options struct {
 	Now  func() time.Time
 	// JournalMax is how many finished attempts the journal keeps at least.
 	JournalMax int
+	// CreateTimeout bounds how long a backend's create can run, counted from
+	// Begin: a pending instance that isn't found is taken to be absent only
+	// after it. The engine must give up on a create sooner than this.
+	CreateTimeout time.Duration
+	// RegisterTimeout is the same for asking the forge for a runner, counted
+	// from RunnerRequested.
+	RegisterTimeout time.Duration
 }
+
+const (
+	DefaultCreateTimeout   = 15 * time.Minute
+	DefaultRegisterTimeout = 5 * time.Minute
+)
 
 // Ledger is a handle on the ledger in one directory.
 type Ledger struct {
@@ -54,6 +66,8 @@ type Ledger struct {
 	self Owner
 	now  func() time.Time
 	jmax int
+
+	createTimeout, registerTimeout time.Duration
 }
 
 func newLedger(dir string, o Options) (*Ledger, error) {
@@ -66,10 +80,17 @@ func newLedger(dir string, o Options) (*Ledger, error) {
 	if o.JournalMax <= 0 {
 		o.JournalMax = 500
 	}
+	if o.CreateTimeout <= 0 {
+		o.CreateTimeout = DefaultCreateTimeout
+	}
+	if o.RegisterTimeout <= 0 {
+		o.RegisterTimeout = DefaultRegisterTimeout
+	}
 	if !o.Self.valid() {
 		return nil, fmt.Errorf("ledger: invalid owner %+v", o.Self)
 	}
-	return &Ledger{dir: dir, fs: o.FS, self: o.Self, now: o.Now, jmax: o.JournalMax}, nil
+	return &Ledger{dir: dir, fs: o.FS, self: o.Self, now: o.Now, jmax: o.JournalMax,
+		createTimeout: o.CreateTimeout, registerTimeout: o.RegisterTimeout}, nil
 }
 
 // Init makes an empty ledger in dir if there is none, and otherwise checks that
@@ -275,7 +296,7 @@ func (l *Ledger) RunnerRequested(id, name string) (Attempt, error) {
 		if a.Runner != RunnerNone || a.Settling || name == "" {
 			return fmt.Errorf("%w: runner is %s", ErrStep, a.Runner)
 		}
-		a.Runner, a.RunnerName = RunnerPending, name
+		a.Runner, a.RunnerName, a.Requested = RunnerPending, name, l.now().UTC()
 		return nil
 	})
 }

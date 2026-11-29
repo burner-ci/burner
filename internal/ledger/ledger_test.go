@@ -124,8 +124,23 @@ func TestLostCreate(t *testing.T) {
 					w.live.kill(ownerA)
 					l = w.open(ownerB, nil)
 					w.recoverAll(ctx, l)
-				} else if done, err := l.Settle(ctx, a.ID, "create failed", w.settlers()); err != nil || !done {
-					t.Fatalf("settle: %v %v", done, err)
+				} else {
+					done, err := l.Settle(ctx, a.ID, "create failed", w.settlers())
+					if exists && (err != nil || !done) {
+						t.Fatalf("settle: %v %v", done, err)
+					}
+					if !exists {
+						// Not found: it may still be on its way, so it waits out
+						// the create timeout before it is taken as absent.
+						var we *waitError
+						if done || !errors.As(err, &we) {
+							t.Fatalf("absent instance struck at once: %v %v", done, err)
+						}
+						w.clock.advance(DefaultCreateTimeout)
+						if rep, err := l.Recover(ctx, w.live, w.settlers()); err != nil || rep.Finished != 1 {
+							t.Fatalf("after the timeout: %+v %v", rep, err)
+						}
+					}
 				}
 				w.clean(l)
 				if w.b.finds == 0 {
@@ -410,7 +425,11 @@ func TestJobOwner(t *testing.T) {
 		t.Fatal("a running job's attempt was taken")
 	}
 	running = false // cleanup never came
-	if rep, _ := svc.Recover(ctx, liveness, w.settlers()); rep.Adopted != 1 || rep.Finished != 1 {
+	if rep, _ := svc.Recover(ctx, liveness, w.settlers()); rep.Adopted != 1 || rep.Finished != 0 {
+		t.Fatalf("%+v", rep)
+	}
+	w.clock.advance(DefaultCreateTimeout) // its instance was never created
+	if rep, _ := svc.Recover(ctx, liveness, w.settlers()); rep.Finished != 1 {
 		t.Fatalf("%+v", rep)
 	}
 	w.clean(svc)
@@ -642,6 +661,136 @@ func TestJournalTornLine(t *testing.T) {
 	if err != nil || skipped != 1 || len(h) != 2 || h[1].Attempt != id {
 		t.Fatalf("after a torn line: %v skipped %d %v", h, skipped, err)
 	}
+}
+
+// A create that is still running when its owner dies lands after recovery
+// first looked: the attempt waits out the create timeout, keeping its lease,
+// and the instance is destroyed once it shows.
+func TestLateCreate(t *testing.T) {
+	for _, lands := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lands=%v", lands), func(t *testing.T) {
+			w := newWorld(t)
+			la := w.open(ownerA, nil)
+			a, err := la.Begin(spec, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A starts the create and dies; the create goes on without it.
+			w.live.kill(ownerA)
+			lb := w.open(ownerB, nil)
+			rep, err := lb.Recover(ctx, w.live, w.settlers())
+			if err != nil || rep.Adopted != 1 || rep.Finished != 0 {
+				t.Fatalf("struck an instance that may still be on its way: %+v %v", rep, err)
+			}
+			if _, err := lb.Begin(spec, 1); !errors.Is(err, ErrPoolFull) {
+				t.Fatalf("the lease went while the create may run: %v", err)
+			}
+			if lands {
+				w.clock.advance(5 * time.Minute)
+				if _, err := w.b.Create(a.Handle); err != nil { // the clone finishes
+					t.Fatal(err)
+				}
+			}
+			w.clock.advance(DefaultCreateTimeout)
+			if rep, err := lb.Recover(ctx, w.live, w.settlers()); err != nil || rep.Finished != 1 {
+				t.Fatalf("%+v %v", rep, err)
+			}
+			if len(w.b.destroys) != map[bool]int{true: 1, false: 0}[lands] {
+				t.Fatalf("destroys %v", w.b.destroys)
+			}
+			w.clean(lb)
+		})
+	}
+}
+
+// The same for a runner whose registration may land late.
+func TestLateRunner(t *testing.T) {
+	w := newWorld(t)
+	la := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, la, 4); err != nil { // runner requested, forge not asked yet
+		t.Fatal(err)
+	}
+	a := mustOne(t, la)
+	w.live.kill(ownerA)
+	lb := w.open(ownerB, nil)
+	lb.Recover(ctx, w.live, w.settlers())
+	if got := mustOne(t, lb); got.Runner != RunnerPending || got.OwesInstance() {
+		t.Fatalf("%+v", got)
+	}
+	if _, err := w.f.NewRunner(a.Repo, a.RunnerName); err != nil { // the request lands late
+		t.Fatal(err)
+	}
+	w.clock.advance(DefaultRegisterTimeout)
+	if rep, _ := lb.Recover(ctx, w.live, w.settlers()); rep.Finished != 1 {
+		t.Fatalf("%+v", rep)
+	}
+	w.clean(lb)
+}
+
+// Giving up on a runner that takes its job at the deadline: the job wins.
+func TestGiveUpWhenTheJobCame(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, l, 7); err != nil { // listening
+		t.Fatal(err)
+	}
+	a := mustOne(t, l)
+	w.f.setBusy(a.RunnerID, true) // took the job just now; the ledger doesn't know yet
+	took, done, err := l.GiveUp(ctx, a.ID, "no job came", w.settlers())
+	if !took || done || err != nil {
+		t.Fatalf("give up: took=%v done=%v %v", took, done, err)
+	}
+	a = mustOne(t, l)
+	if a.Phase != PhaseRunning || a.Settling || !a.OwesInstance() || len(w.b.destroys) != 0 {
+		t.Fatalf("the job's instance was touched: %+v %v", a, w.b.destroys)
+	}
+	if n, _ := l.Supply(a.Forge, a.Repo, a.Queue); n != 1 {
+		t.Fatalf("supply %d", n)
+	}
+	// The forge down: nothing is destroyed either, and it can be tried again.
+	w.f.setBusy(a.RunnerID, false)
+	w.f.setDown(true)
+	if took, done, err := l.GiveUp(ctx, a.ID, "", w.settlers()); took || done || !errors.Is(err, errDown) || len(w.b.destroys) != 0 {
+		t.Fatalf("forge down: %v %v %v", took, done, err)
+	}
+	w.f.setDown(false)
+	if took, done, err := l.GiveUp(ctx, a.ID, "no job came", w.settlers()); took || !done || err != nil {
+		t.Fatalf("idle runner: %v %v %v", took, done, err)
+	}
+	w.clean(l)
+}
+
+// A runner still registered counts against demand whatever cleanup is doing:
+// it can take a job, or have one the ledger didn't hear of.
+func TestSupplyWhileRunnerRegistered(t *testing.T) {
+	t.Run("cleanup failing", func(t *testing.T) {
+		w := newWorld(t)
+		l := w.open(ownerA, nil)
+		w.lifecycle(ctx, l, 7)
+		a := mustOne(t, l)
+		w.b.noDelete = -1
+		w.f.setDown(true)
+		if done, _ := l.Settle(ctx, a.ID, "", w.settlers()); done {
+			t.Fatal("settled with everything failing")
+		}
+		if n, _ := l.Supply(a.Forge, a.Repo, a.Queue); n != 1 {
+			t.Fatalf("a registered runner not counted: %d", n)
+		}
+	})
+	t.Run("job taken before the ledger heard", func(t *testing.T) {
+		w := newWorld(t)
+		w.lifecycle(ctx, w.open(ownerA, nil), 7)
+		lb := w.open(ownerB, nil)
+		a := mustOne(t, lb)
+		w.f.setBusy(a.RunnerID, true) // took a job, then A died before writing Running
+		w.live.kill(ownerA)
+		lb.Recover(ctx, w.live, w.settlers())
+		if n, _ := lb.Supply(a.Forge, a.Repo, a.Queue); n != 1 {
+			t.Fatalf("the forge counts the job, the ledger %d", n)
+		}
+		w.recoverAll(ctx, lb)
+		w.clean(lb)
+	})
 }
 
 func mustOne(t *testing.T, l *Ledger) Attempt {

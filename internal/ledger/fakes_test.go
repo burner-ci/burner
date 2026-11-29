@@ -13,7 +13,7 @@ import (
 
 var (
 	errDown     = errors.New("fake: not answering")
-	errBusy     = errors.New("fake: runner is busy")
+	errBusy     = fmt.Errorf("fake: %w", ErrRunnerBusy)
 	errLost     = errors.New("fake: the answer was lost")
 	errNoDelete = errors.New("fake: won't destroy")
 )
