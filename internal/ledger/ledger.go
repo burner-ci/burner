@@ -244,7 +244,10 @@ func randomID() string {
 // Begin takes a lease on the pool and writes a new attempt with the handle its
 // instance will be created under, in one step. It fails with ErrPoolFull when
 // the attempts holding the pool's leases number poolSize or more. Only after it
-// returns may the instance be created.
+// returns without an error may the instance be created. On any other error
+// the attempt is returned with its ID: it may have been written, and if so it
+// is marked given up and is settled by Recover; if even that failed, the caller
+// can Settle it.
 func (l *Ledger) Begin(s Spec, poolSize int) (Attempt, error) {
 	b := make([]byte, 7)
 	rand.Read(b)
@@ -272,6 +275,19 @@ func (l *Ledger) Begin(s Spec, poolSize int) (Attempt, error) {
 		st.Attempts = append(st.Attempts, a)
 		return nil
 	})
+	if err != nil && !errors.Is(err, ErrPoolFull) {
+		// The entry may be written although the write reported an error (the
+		// rename went through, then the directory sync failed). Mark it given
+		// up, so that Recover settles it instead of it holding its lease for as
+		// long as this process lives. The attempt goes back with its ID.
+		if _, aerr := l.mine(a.ID, func(x *Attempt) error {
+			x.Settling, x.Outcome = true, "begin failed: "+err.Error()
+			return nil
+		}); aerr != nil && !errors.Is(aerr, ErrNotFound) {
+			err = errors.Join(err, fmt.Errorf("ledger: and marking it given up: %w", aerr))
+		}
+		return a, err
+	}
 	if err != nil {
 		return Attempt{}, err
 	}

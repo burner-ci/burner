@@ -793,6 +793,35 @@ func TestSupplyWhileRunnerRegistered(t *testing.T) {
 	})
 }
 
+// An I/O error inside Begin's write, in a process that lives on: whether or
+// not the entry landed, its lease doesn't stay held by a live process forever.
+func TestBeginWriteErrorInLiveProcess(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		for n := 1; n <= 6; n++ { // create, write, sync, close, rename, sync dir
+			t.Run(fmt.Sprintf("op-%d-after-%v", n, after), func(t *testing.T) {
+				w := newWorld(t)
+				ffs := &fsystest.Faulty{FS: fsys.OS{}, FailAt: n, After: after, Survive: true}
+				l := w.open(ownerA, ffs)
+				a, err := l.Begin(spec, 1)
+				if !errors.Is(err, fsystest.ErrInjected) || a.ID == "" {
+					t.Fatalf("begin: %+v %v", a, err)
+				}
+				if got, _ := l.Attempts(); len(got) == 1 && !got[0].Settling {
+					t.Fatal("a written entry left as if under way")
+				}
+				w.clock.advance(DefaultCreateTimeout)
+				if _, err := l.Recover(ctx, w.live, w.settlers()); err != nil {
+					t.Fatal(err)
+				}
+				w.clean(l)
+				if _, err := l.Begin(spec, 1); err != nil {
+					t.Fatalf("the pool stayed full: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func mustOne(t *testing.T, l *Ledger) Attempt {
 	t.Helper()
 	all, err := l.Attempts()

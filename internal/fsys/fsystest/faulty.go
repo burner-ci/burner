@@ -22,14 +22,19 @@ var ErrCrashed = errors.New("fsystest: process crashed")
 // effect and the error is returned anyway, as when a process dies just after.
 // Every operation after that fails with ErrCrashed and does nothing, except
 // releasing a lock, which the kernel does for a dead process.
+//
+// With Survive the process lives on: only the FailAt-th operation fails, and
+// the ones after it work, as after an I/O error that a running process sees.
 type Faulty struct {
-	FS     fsys.FS
-	FailAt int
-	After  bool
+	FS      fsys.FS
+	FailAt  int
+	After   bool
+	Survive bool
 
 	mu      sync.Mutex
 	n       int
 	crashed bool
+	hit     bool
 }
 
 var _ fsys.FS = (*Faulty)(nil)
@@ -45,7 +50,7 @@ func (f *Faulty) Ops() int {
 func (f *Faulty) Crashed() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.crashed
+	return f.hit
 }
 
 // step decides the fate of one counted operation: run it fully, partly, or not.
@@ -57,7 +62,8 @@ func (f *Faulty) step() (fail, doIt bool, err error) {
 	}
 	f.n++
 	if f.FailAt != 0 && f.n == f.FailAt {
-		f.crashed = true
+		f.crashed = !f.Survive
+		f.hit = true
 		return true, f.After, ErrInjected
 	}
 	return false, true, nil
