@@ -83,6 +83,28 @@ func (e *waitError) Error() string {
 // Settle destroys the instance first, which ends a job under way. To give up on
 // a runner that may be taking a job at that moment, use GiveUp.
 func (l *Ledger) Settle(ctx context.Context, id, outcome string, s Settlers) (done bool, err error) {
+	// Marked first, before waiting for the lock: a Settle whose context ends
+	// while it waits (or has ended already) still hands the attempt to Recover.
+	if _, err := l.mine(id, func(a *Attempt) error {
+		a.Settling = true
+		if a.Outcome == "" {
+			a.Outcome = outcome
+		}
+		return nil
+	}); errors.Is(err, ErrNotFound) {
+		return l.finishedAlready(id, err)
+	} else if err != nil {
+		return false, err
+	}
+	release, err := l.work(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("%w (the attempt is marked for cleanup, which Recover does)", err)
+	}
+	defer release()
+	return l.settleLocked(ctx, id, outcome, s)
+}
+
+func (l *Ledger) settleLocked(ctx context.Context, id, outcome string, s Settlers) (done bool, err error) {
 	a, err := l.mine(id, func(a *Attempt) error {
 		a.Settling = true
 		if a.Outcome == "" {
@@ -124,6 +146,11 @@ func (l *Ledger) finishedAlready(id string, notFound error) (bool, error) {
 // reason, nothing is destroyed either and the error says why; GiveUp may be
 // called again. Once the runner is gone, the attempt is settled as by Settle.
 func (l *Ledger) GiveUp(ctx context.Context, id, outcome string, s Settlers) (tookJob, done bool, err error) {
+	release, err := l.work(ctx, id)
+	if err != nil {
+		return false, false, err
+	}
+	defer release()
 	a, err := l.Get(id)
 	if err != nil {
 		return false, false, err
@@ -149,7 +176,7 @@ func (l *Ledger) GiveUp(ctx context.Context, id, outcome string, s Settlers) (to
 			return false, false, err
 		}
 	}
-	done, err = l.Settle(ctx, id, outcome, s)
+	done, err = l.settleLocked(ctx, id, outcome, s)
 	return false, done, err
 }
 
@@ -201,6 +228,9 @@ func (l *Ledger) settle(ctx context.Context, a Attempt, s Settlers) (bool, error
 		return false, errors.Join(err, store(rerr))
 	}
 	done, err := l.finish(a.ID)
+	if errors.Is(err, ErrNotFound) {
+		return l.finishedAlready(a.ID, err) // another settle finished it meanwhile
+	}
 	if err != nil {
 		_, rerr := l.mine(a.ID, func(x *Attempt) error {
 			x.LastError, x.NextTry = "moving it to the journal: "+err.Error(), l.now().UTC().Add(Backoff(1))
@@ -220,6 +250,7 @@ func (l *Ledger) settleInstance(ctx context.Context, a Attempt, s Settlers) erro
 		return fmt.Errorf("instance %s: backend %s: %w", a.Handle, a.Backend, err)
 	}
 	if a.Instance == InstancePending {
+		asked := l.now() // a "not found" says nothing of what landed after it was asked
 		exists, err := inst.Find(ctx, a.Handle)
 		if err != nil {
 			return fmt.Errorf("instance %s: looking for it: %w", a.Handle, err)
@@ -227,8 +258,9 @@ func (l *Ledger) settleInstance(ctx context.Context, a Attempt, s Settlers) erro
 		if !exists {
 			// A create may still be under way (a clone whose caller died, an
 			// answer that was lost while the backend went on). Absent is final
-			// only once a create begun at Begin can no longer be running.
-			if until := a.Began.Add(l.createTimeout); l.now().Before(until) {
+			// only when the lookup was asked once a create begun at Begin could
+			// no longer be running.
+			if until := a.Began.Add(l.createTimeout); asked.Before(until) {
 				return &waitError{what: "instance " + a.Handle, until: until}
 			}
 			return store(l.struck(a.ID, func(x *Attempt) { x.Instance = InstanceGone }))
@@ -250,12 +282,13 @@ func (l *Ledger) settleRunner(ctx context.Context, a Attempt, s Settlers) error 
 	}
 	id := a.RunnerID
 	if a.Runner == RunnerPending {
+		asked := l.now()
 		rid, found, err := r.FindRunner(ctx, a.Repo, a.RunnerName)
 		if err != nil {
 			return fmt.Errorf("runner %s: looking for it: %w", a.RunnerName, err)
 		}
 		if !found {
-			if until := a.Requested.Add(l.registerTimeout); l.now().Before(until) {
+			if until := a.Requested.Add(l.registerTimeout); asked.Before(until) {
 				return &waitError{what: "runner " + a.RunnerName, until: until}
 			}
 			return store(l.struck(a.ID, func(x *Attempt) { x.Runner = RunnerGone }))
@@ -379,7 +412,23 @@ func (l *Ledger) Recover(ctx context.Context, live Liveness, s Settlers) (Report
 		if a.Owner != l.self || !a.Settling || now.Before(a.NextTry) {
 			continue
 		}
-		done, err := l.settle(ctx, a, s)
+		release, ok := l.tryWork(a.ID)
+		if !ok {
+			continue // a Settle or GiveUp of this process has it
+		}
+		// Read again under the lock: a Settle may have ended it, or retried it
+		// and set a later NextTry, since the list was read.
+		cur, gerr := l.Get(a.ID)
+		if errors.Is(gerr, ErrNotFound) || (gerr == nil && (cur.Owner != l.self || !cur.Settling || now.Before(cur.NextTry))) {
+			release()
+			continue
+		}
+		if gerr != nil {
+			release()
+			return rep, gerr
+		}
+		done, err := l.settle(ctx, cur, s)
+		release()
 		if done {
 			rep.Finished++
 		}

@@ -1,0 +1,232 @@
+// Package github is the forge github.com.
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/burner-ci/burner/internal/forge"
+)
+
+// API is GitHub's REST API root.
+const API = "https://api.github.com"
+
+// Client asks GitHub's REST API. The token is asked for on every call, so no
+// copy of it is kept.
+type Client struct {
+	Base  string // API, or a test server
+	HTTP  *http.Client
+	Token func(ctx context.Context) (string, error)
+}
+
+// New is a Client for github.com with a token from gh.
+func New() *Client {
+	return &Client{Base: API, HTTP: &http.Client{Timeout: 30 * time.Second}, Token: TokenFromGH}
+}
+
+// ErrOtherHost is a redirect away from the API's host. The token goes to that
+// host only, whatever the HTTP client would do: such a redirect is refused.
+var ErrOtherHost = errors.New("GitHub redirected to another host, and burner's token goes to its API host only")
+
+// client is c.HTTP with burner's redirect rule: a redirect is followed only to
+// the API's own scheme, host and port, so the token is never sent elsewhere.
+func (c *Client) client() *http.Client {
+	hc := http.Client{}
+	if c.HTTP != nil {
+		hc = *c.HTTP
+	}
+	base, _ := url.Parse(c.Base)
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if base == nil || req.URL.Scheme != base.Scheme || req.URL.Host != base.Host {
+			return fmt.Errorf("%w (%s)", ErrOtherHost, req.URL.Host)
+		}
+		if len(via) >= 5 {
+			return errors.New("GitHub redirected too many times")
+		}
+		return nil
+	}
+	return &hc
+}
+
+// ErrRateLimited is GitHub refusing calls until its limit resets.
+var ErrRateLimited = errors.New("GitHub's rate limit for this token is used up")
+
+// ErrToken is a token GitHub doesn't accept.
+var ErrToken = errors.New("GitHub doesn't accept the token")
+
+type apiError struct {
+	Status  int
+	Message string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("GitHub answered %d: %s", e.Status, e.Message)
+}
+
+const maxBody = 1 << 20
+
+// errNotFound is a 404. Only the repository's own lookup turns it into
+// forge.ErrNoRepo: a 404 on one of its settings says nothing of the repo's
+// existence.
+var errNotFound = errors.New("GitHub answered 404")
+
+// get fetches path into v. A 404 is errNotFound. Whatever comes back is
+// checked to be JSON of the expected shape by the caller: an error page can
+// look like an answer.
+func (c *Client) get(ctx context.Context, path string, v any) error {
+	tok, err := c.Token(ctx)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(c.Base, "/")+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("User-Agent", "burner")
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return fmt.Errorf("asking GitHub: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return fmt.Errorf("reading GitHub's answer: %w", err)
+	}
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusNotFound:
+		return errNotFound
+	case resp.StatusCode == http.StatusUnauthorized:
+		return ErrToken
+	case (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
+		(resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != ""):
+		return fmt.Errorf("%w (until %s)", ErrRateLimited, resetTime(resp.Header))
+	default:
+		var m struct {
+			Message string `json:"message"`
+		}
+		json.Unmarshal(body, &m)
+		if m.Message == "" {
+			m.Message = http.StatusText(resp.StatusCode)
+		}
+		return &apiError{Status: resp.StatusCode, Message: m.Message}
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		return fmt.Errorf("GitHub's answer to %s is not JSON (%q)", path, ct)
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return fmt.Errorf("GitHub's answer to %s doesn't parse: %w", path, err)
+	}
+	return nil
+}
+
+func resetTime(h http.Header) string {
+	if s, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+		return time.Unix(s, 0).UTC().Format(time.RFC3339)
+	}
+	if s, err := strconv.Atoi(h.Get("Retry-After")); err == nil {
+		return fmt.Sprintf("%d seconds from now", s)
+	}
+	return "later"
+}
+
+// The values of a public repo's fork pull request approval setting.
+const (
+	ApprovalNewToGitHub = "first_time_contributors_new_to_github"
+	ApprovalFirstTime   = "first_time_contributors"
+	ApprovalAllOutside  = "all_external_contributors"
+)
+
+// Check asks GitHub what burner needs to know of a repository.
+func (c *Client) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error) {
+	base := "/repos/" + url.PathEscape(r.Owner) + "/" + url.PathEscape(r.Name)
+	var repo struct {
+		ID          *int64  `json:"id"`
+		FullName    *string `json:"full_name"`
+		Private     *bool   `json:"private"`
+		Visibility  string  `json:"visibility"`
+		Archived    bool    `json:"archived"`
+		Permissions *struct {
+			Admin *bool `json:"admin"`
+		} `json:"permissions"`
+	}
+	if err := c.get(ctx, base, &repo); errors.Is(err, errNotFound) {
+		return forge.RepoInfo{}, fmt.Errorf("%s: %w", r, forge.ErrNoRepo)
+	} else if err != nil {
+		return forge.RepoInfo{}, fmt.Errorf("%s: %w", r, err)
+	}
+	if repo.ID == nil || repo.FullName == nil || repo.Private == nil || repo.Permissions == nil || repo.Permissions.Admin == nil {
+		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub's answer lacks the repo's ID, name, visibility or permissions", r)
+	}
+	if *repo.ID <= 0 {
+		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub gave it the ID %d", r, *repo.ID)
+	}
+	name, err := forge.ParseRepo(*repo.FullName)
+	if err != nil {
+		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub named it oddly: %w", r, err)
+	}
+	info := forge.RepoInfo{ID: *repo.ID, Repo: name, Admin: *repo.Permissions.Admin, Archived: repo.Archived}
+	switch {
+	case repo.Visibility == forge.Private || repo.Visibility == forge.Public || repo.Visibility == forge.Internal:
+		info.Visibility = repo.Visibility
+	case repo.Visibility == "" && *repo.Private:
+		info.Visibility = forge.Private
+	case repo.Visibility == "" && !*repo.Private:
+		info.Visibility = forge.Public
+	default:
+		return forge.RepoInfo{}, fmt.Errorf("%s: unknown visibility %q", r, repo.Visibility)
+	}
+	// An internal repository is reported as private too: only private and public
+	// must agree with the flag.
+	if (info.Visibility == forge.Private && !*repo.Private) || (info.Visibility == forge.Public && *repo.Private) {
+		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub's answer contradicts itself on visibility", r)
+	}
+	if !info.Admin {
+		return info, nil // the rest needs admin; the policy refuses anyway
+	}
+	var actions struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := c.get(ctx, base+"/actions/permissions", &actions); err != nil {
+		return forge.RepoInfo{}, fmt.Errorf("%s: its Actions settings: %w", r, err)
+	}
+	if actions.Enabled == nil {
+		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub's answer on Actions lacks whether they are enabled", r)
+	}
+	info.ActionsEnabled = *actions.Enabled
+	if info.Visibility == forge.Public {
+		// Only a public repo has this setting: a private one gets 422.
+		var appr struct {
+			Policy *string `json:"approval_policy"`
+		}
+		if err := c.get(ctx, base+"/actions/permissions/fork-pr-contributor-approval", &appr); err != nil {
+			return forge.RepoInfo{}, fmt.Errorf("%s: its approval setting for outside contributors: %w", r, err)
+		}
+		switch p := ptr(appr.Policy); p {
+		case ApprovalNewToGitHub, ApprovalFirstTime, ApprovalAllOutside:
+			info.ApprovalSetting = p
+			info.ApprovalForAllOutside = p == ApprovalAllOutside
+		default:
+			return forge.RepoInfo{}, fmt.Errorf("%s: unknown approval setting %q", r, p)
+		}
+	}
+	return info, nil
+}
+
+func ptr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}

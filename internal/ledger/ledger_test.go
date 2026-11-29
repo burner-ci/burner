@@ -831,6 +831,8 @@ func TestBeginWriteErrorInLiveProcess(t *testing.T) {
 	}
 }
 
+// Torn lines alone, as repeated crashes mid-append leave, count toward the
+// bound: the next append rotates them away.
 func TestJournalBoundedUnderTornAppends(t *testing.T) {
 	w := newWorld(t)
 	l, err := Open(w.dir, Options{Self: ownerA, Now: w.clock.now, JournalMax: 3})
@@ -838,21 +840,55 @@ func TestJournalBoundedUnderTornAppends(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(w.dir, journalName)
-	for range 40 {
-		if _, err := w.lifecycle(ctx, l, 0); err != nil {
-			t.Fatal(err)
-		}
-		f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if _, err := w.lifecycle(ctx, l, 0); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	for range 30 {
 		f.WriteString(`{"attempt":"torn` + "\n")
-		f.Close()
+	}
+	f.Close()
+	id, err := w.lifecycle(ctx, l, 0) // one good append: 1 good + 30 torn + 1 > 2*3
+	if err != nil {
+		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(path)
-	if lines := strings.Count(string(raw), "\n"); lines > 2*3+2 {
-		t.Fatalf("journal grew to %d lines", lines)
+	if lines := strings.Count(string(raw), "\n"); lines > 3+1 {
+		t.Fatalf("journal holds %d lines after an append over 30 torn ones", lines)
+	}
+	if h, skipped, _ := l.History(5); skipped != 0 || h[len(h)-1].Attempt != id {
+		t.Fatalf("%v skipped %d", h, skipped)
 	}
 }
 
 var ownerC = ProcessOwner(1003, "300.000003")
+
+// Supplies, case by case.
+func TestSuppliesTable(t *testing.T) {
+	base := Attempt{Instance: InstanceCreated, Runner: RunnerRegistered, Phase: PhaseListening}
+	cases := []struct {
+		name string
+		mod  func(a *Attempt)
+		want bool
+	}{
+		{"listening", func(a *Attempt) {}, true},
+		{"starting, no runner yet", func(a *Attempt) { a.Runner, a.Phase = RunnerNone, PhaseStarting }, true},
+		{"giving up, no runner, instance not yet gone", func(a *Attempt) { a.Runner, a.Settling = RunnerNone, true }, false},
+		{"no runner, instance gone", func(a *Attempt) { a.Runner, a.Instance = RunnerNone, InstanceGone }, false},
+		{"settling, runner still registered", func(a *Attempt) { a.Settling = true }, true},
+		{"settling, runner pending", func(a *Attempt) { a.Settling, a.Runner = true, RunnerPending }, true},
+		{"job ended", func(a *Attempt) { a.JobEnded = true }, false},
+		{"runner gone", func(a *Attempt) { a.Runner = RunnerGone }, false},
+		{"running, instance gone, runner busy", func(a *Attempt) { a.Phase, a.Instance, a.Settling = PhaseRunning, InstanceGone, true }, true},
+	}
+	for _, c := range cases {
+		a := base
+		c.mod(&a)
+		if got := a.Supplies(); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
 
 // Power loss: a disk keeps only what was synced, under the names a directory
 // sync made durable. Process A dies at every file operation of a lifecycle,
@@ -870,7 +906,9 @@ func TestPowerLossAtEveryWrite(t *testing.T) {
 	// faults before the operation only, and every 7th fault in B's recovery.
 	bStep, minCases := 1, 5000
 	if testing.Short() {
-		journals, afters, bStep, minCases = journals[2:], afters[:1], 7, 200
+		// existing-journal: the one case where both journal syncs are checked
+		// (a line kept needs a bound above the lines preloaded).
+		journals, afters, bStep, minCases = journals[1:2], afters[:1], 7, 200
 	}
 	cases := 0
 	for _, j := range journals {
@@ -1090,6 +1128,281 @@ func TestInitRefusesALostLedger(t *testing.T) {
 	var ue *UnreadableError
 	if _, err := Init(w.dir, w.opts(ownerA, nil)); !errors.As(err, &ue) {
 		t.Fatalf("init over a lost ledger: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.dir, fileName)); err == nil {
+		t.Fatal("an empty ledger was started")
+	}
+}
+
+// A create the backend refused outright frees the lease at once; a runner the
+// forge refused stops counting at once. A lost answer still waits.
+func TestRefusedOutright(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	a, err := l.Begin(spec, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.CreateFailed(a.ID, "no space for the clone"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := l.PoolUsage(spec.Pool); n != 0 {
+		t.Fatalf("a refused create still holds its lease: %d", n)
+	}
+	if done, err := l.Settle(ctx, a.ID, "", w.settlers()); !done || err != nil {
+		t.Fatalf("%v %v", done, err)
+	}
+	if w.b.finds != 0 {
+		t.Fatal("the backend was asked about an instance it said it never made")
+	}
+	w.clean(l)
+	if h, _, _ := l.History(1); !strings.Contains(h[0].Outcome, "no space") {
+		t.Fatalf("%+v", h)
+	}
+
+	w.pool = 5
+	if _, err := w.lifecycle(ctx, l, 4); err != nil { // runner requested
+		t.Fatal(err)
+	}
+	b := mustOne(t, l)
+	if _, err := l.RunnerRefused(b.ID, "repo has too many runners"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := l.Supply(b.Forge, b.Repo, b.Queue); n != 0 {
+		t.Fatalf("a refused runner still counts: %d", n)
+	}
+	if done, _ := l.Settle(ctx, b.ID, "", w.settlers()); !done {
+		t.Fatal("not settled")
+	}
+	w.clean(l)
+	// Not after the step: a created instance can't be "refused".
+	c, _ := l.Begin(spec, 5)
+	l.Created(c.ID, "i-x")
+	if _, err := l.CreateFailed(c.ID, "x"); !errors.Is(err, ErrStep) {
+		t.Fatalf("refused after created: %v", err)
+	}
+}
+
+// Settle and Recover of one process on the same attempt at once: one does the
+// work, neither reports a failure that isn't one.
+func TestSettleAndRecoverAtOnce(t *testing.T) {
+	for round := range 50 {
+		w := newWorld(t)
+		l := w.open(ownerA, nil)
+		if _, err := w.lifecycle(ctx, l, 9); err != nil {
+			t.Fatal(err)
+		}
+		a := mustOne(t, l)
+		l.mine(a.ID, func(x *Attempt) error { x.Settling = true; return nil }) // due for Recover too
+		var wg sync.WaitGroup
+		var sDone bool
+		var sErr, rErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); sDone, sErr = l.Settle(ctx, a.ID, "", w.settlers()) }()
+		go func() { defer wg.Done(); _, rErr = l.Recover(ctx, w.live, w.settlers()) }()
+		wg.Wait()
+		if !sDone || sErr != nil || rErr != nil {
+			t.Fatalf("round %d: settle %v %v, recover %v", round, sDone, sErr, rErr)
+		}
+		w.clean(l)
+		if w.b.calls != 1 || w.f.removes != 1 {
+			t.Fatalf("round %d: Destroy called %d times, RemoveRunner %d: the work was done twice", round, w.b.calls, w.f.removes)
+		}
+		if n := l.workHeld(); n != 0 {
+			t.Fatalf("round %d: %d attempt locks kept", round, n)
+		}
+	}
+}
+
+// GiveUp and Recover at once on a runner that got no job: one does the work.
+func TestGiveUpAndRecoverAtOnce(t *testing.T) {
+	for round := range 50 {
+		w := newWorld(t)
+		l := w.open(ownerA, nil)
+		if _, err := w.lifecycle(ctx, l, 7); err != nil { // listening
+			t.Fatal(err)
+		}
+		a := mustOne(t, l)
+		w.f.onFind = nil
+		var wg sync.WaitGroup
+		var gErr, rErr error
+		var gDone bool
+		wg.Add(2)
+		go func() { defer wg.Done(); _, gDone, gErr = l.GiveUp(ctx, a.ID, "no job came", w.settlers()) }()
+		go func() {
+			defer wg.Done()
+			for range 20 { // keep recovering while GiveUp runs
+				if _, err := l.Recover(ctx, w.live, w.settlers()); err != nil {
+					rErr = err
+				}
+			}
+		}()
+		wg.Wait()
+		if !gDone || gErr != nil || rErr != nil {
+			t.Fatalf("round %d: give up %v %v, recover %v", round, gDone, gErr, rErr)
+		}
+		w.clean(l)
+		if w.b.calls != 1 || w.f.removes != 1 {
+			t.Fatalf("round %d: Destroy %d, RemoveRunner %d", round, w.b.calls, w.f.removes)
+		}
+	}
+}
+
+// A Recover that runs while a Settle or GiveUp of the same process is in its
+// backend call skips that attempt: deterministic, from inside the call.
+func TestRecoverSkipsWorkInProgress(t *testing.T) {
+	for _, giveUp := range []bool{false, true} {
+		w := newWorld(t)
+		l := w.open(ownerA, nil)
+		stop := 9
+		if giveUp {
+			stop = 7
+		}
+		if _, err := w.lifecycle(ctx, l, stop); err != nil {
+			t.Fatal(err)
+		}
+		a := mustOne(t, l)
+		var rErr error
+		w.b.onDestroy = func() { _, rErr = l.Recover(ctx, w.live, w.settlers()) }
+		var done bool
+		var err error
+		if giveUp {
+			_, done, err = l.GiveUp(ctx, a.ID, "no job came", w.settlers())
+		} else {
+			l.mine(a.ID, func(x *Attempt) error { x.Settling = true; return nil })
+			done, err = l.Settle(ctx, a.ID, "", w.settlers())
+		}
+		if !done || err != nil || rErr != nil {
+			t.Fatalf("giveUp=%v: %v %v, recover %v", giveUp, done, err, rErr)
+		}
+		if w.b.calls != 1 || w.f.removes != 1 {
+			t.Fatalf("giveUp=%v: Recover did the work again: Destroy %d, RemoveRunner %d", giveUp, w.b.calls, w.f.removes)
+		}
+		w.clean(l)
+	}
+}
+
+// A Settle waiting for an attempt's lock gives up when its context ends.
+func TestSettleWaitHonoursContext(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	w.lifecycle(ctx, l, 9)
+	a := mustOne(t, l)
+	release, err := l.work(ctx, a.ID) // held, as by a cleanup stuck in a backend call
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := l.Settle(short, a.ID, "", w.settlers()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("settle behind a held lock: %v", err)
+	}
+	// The waiter that gave up must not have let go of the holder's lock.
+	if r2, ok := l.tryWork(a.ID); ok {
+		r2()
+		t.Fatal("a second caller took the lock while its holder still held it")
+	}
+	// A waiter still waiting gets it when the holder lets go.
+	got := make(chan error, 1)
+	go func() {
+		r, err := l.work(ctx, a.ID)
+		if err == nil {
+			r()
+		}
+		got <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	release()
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+	if done, err := l.Settle(ctx, a.ID, "", w.settlers()); !done || err != nil {
+		t.Fatal(done, err)
+	}
+	if n := l.workHeld(); n != 0 {
+		t.Fatalf("%d attempt locks kept", n)
+	}
+}
+
+// A lookup asked before the create timeout and answered after it is not final.
+func TestLookupStraddlingTheTimeout(t *testing.T) {
+	w := newWorld(t)
+	la := w.open(ownerA, nil)
+	a, _ := la.Begin(spec, 1)
+	w.live.kill(ownerA)
+	lb := w.open(ownerB, nil)
+	w.clock.advance(DefaultCreateTimeout - time.Second)
+	w.b.onFind = func() { w.clock.advance(time.Minute) } // the answer comes after the deadline
+	rep, err := lb.Recover(ctx, w.live, w.settlers())
+	if err != nil || rep.Finished != 0 {
+		t.Fatalf("a lookup asked before the deadline was taken as final: %+v %v", rep, err)
+	}
+	w.b.onFind = nil
+	w.b.Create(a.Handle) // it landed meanwhile
+	w.clock.advance(time.Minute)
+	w.recoverAll(ctx, lb)
+	w.clean(lb)
+	if len(w.b.destroys) != 1 {
+		t.Fatal("the late instance wasn't destroyed")
+	}
+}
+
+// The runner half of the rule: a FindRunner asked before the register timeout
+// and answered after it is not final.
+func TestRunnerLookupStraddlingTheTimeout(t *testing.T) {
+	w := newWorld(t)
+	la := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, la, 4); err != nil { // runner requested
+		t.Fatal(err)
+	}
+	a := mustOne(t, la)
+	w.live.kill(ownerA)
+	lb := w.open(ownerB, nil)
+	w.clock.advance(DefaultRegisterTimeout - time.Second)
+	w.f.onFind = func() { w.clock.advance(time.Minute) }
+	lb.Recover(ctx, w.live, w.settlers())
+	if got := mustOne(t, lb); got.Runner != RunnerPending {
+		t.Fatalf("a lookup asked before the deadline was taken as final: %+v", got)
+	}
+	w.f.onFind = nil
+	w.f.NewRunner(a.Repo, a.RunnerName) // it landed meanwhile
+	w.clock.advance(DefaultCreateTimeout)
+	w.recoverAll(ctx, lb)
+	w.clean(lb)
+}
+
+// RunnerRefused hands the attempt to Recover: no Settle call needed.
+func TestRunnerRefusedIsRecovered(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, l, 4); err != nil {
+		t.Fatal(err)
+	}
+	a := mustOne(t, l)
+	if _, err := l.RunnerRefused(a.ID, "refused"); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := l.Recover(ctx, w.live, w.settlers()); err != nil || rep.Finished != 1 {
+		t.Fatalf("%+v %v", rep, err)
+	}
+	w.clean(l)
+}
+
+// Init where the ledger is gone and the journal can't be read: it stops.
+func TestInitWithUnreadableJournal(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	w.lifecycle(ctx, l, 0)
+	os.Remove(filepath.Join(w.dir, fileName))
+	jp := filepath.Join(w.dir, journalName)
+	os.Chmod(jp, 0)
+	defer os.Chmod(jp, 0o600)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	var ue *UnreadableError
+	if _, err := Init(w.dir, w.opts(ownerA, nil)); !errors.As(err, &ue) {
+		t.Fatalf("init with an unreadable journal: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(w.dir, fileName)); err == nil {
 		t.Fatal("an empty ledger was started")

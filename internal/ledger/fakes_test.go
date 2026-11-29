@@ -27,6 +27,9 @@ type fakeBackend struct {
 	lose      string // "exists" or "absent": the next Create's answer is lost
 	noDelete  int    // the next n Destroys fail; -1 always
 	finds     int
+	onFind    func() // runs while Find is answering, outside the lock
+	calls     int    // every Destroy call, whatever it found
+	onDestroy func() // runs once, at the next Destroy, before it does anything
 	destroys  []string
 	violation string
 }
@@ -60,15 +63,27 @@ func (b *fakeBackend) Create(handle string) (string, error) {
 
 func (b *fakeBackend) Find(_ context.Context, handle string) (bool, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.finds++
 	_, ok := b.inst[handle]
+	hook := b.onFind
+	b.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return ok, nil
 }
 
 func (b *fakeBackend) Destroy(_ context.Context, handle, id string) error {
 	b.mu.Lock()
+	hook := b.onDestroy
+	b.onDestroy = nil
+	b.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.calls++
 	if b.noDelete != 0 {
 		if b.noDelete > 0 {
 			b.noDelete--
@@ -114,6 +129,8 @@ type fakeForge struct {
 	runners map[int64]*fakeRunner
 	next    int64
 	down    bool
+	onFind  func() // runs while FindRunner is answering, outside the lock
+	removes int    // every RemoveRunner call
 }
 
 func newForge() *fakeForge {
@@ -159,21 +176,28 @@ func (f *fakeForge) setDown(down bool) {
 
 func (f *fakeForge) FindRunner(_ context.Context, repo, name string) (int64, bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.down {
-		return 0, false, errDown
-	}
-	for id, r := range f.runners {
+	hook := f.onFind
+	var id int64
+	found, down := false, f.down
+	for rid, r := range f.runners {
 		if r.repo == repo && r.name == name {
-			return id, true, nil
+			id, found = rid, true
 		}
 	}
-	return 0, false, nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if down {
+		return 0, false, errDown
+	}
+	return id, found, nil
 }
 
 func (f *fakeForge) RemoveRunner(_ context.Context, repo string, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.removes++
 	if f.down {
 		return errDown
 	}
