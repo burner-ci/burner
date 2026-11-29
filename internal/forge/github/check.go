@@ -82,11 +82,17 @@ var errNotFound = errors.New("GitHub answered 404")
 // checked to be JSON of the expected shape by the caller: an error page can
 // look like an answer.
 func (c *Client) get(ctx context.Context, path string, v any) error {
+	return c.request(ctx, http.MethodGet, path, v)
+}
+
+// request is one call to the API. v is nil for a call that answers nothing
+// (204).
+func (c *Client) request(ctx context.Context, method, path string, v any) error {
 	tok, err := c.Token(ctx)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(c.Base, "/")+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(c.Base, "/")+path, nil)
 	if err != nil {
 		return err
 	}
@@ -105,6 +111,8 @@ func (c *Client) get(ctx context.Context, path string, v any) error {
 	}
 	switch {
 	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusNoContent && v == nil:
+		return nil
 	case resp.StatusCode == http.StatusNotFound:
 		return errNotFound
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -121,6 +129,9 @@ func (c *Client) get(ctx context.Context, path string, v any) error {
 			m.Message = http.StatusText(resp.StatusCode)
 		}
 		return &apiError{Status: resp.StatusCode, Message: m.Message}
+	}
+	if v == nil {
+		return nil
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		return fmt.Errorf("GitHub's answer to %s is not JSON (%q)", path, ct)
