@@ -102,15 +102,43 @@ func TestImageRedirectElsewhereRefused(t *testing.T) {
 }
 
 func TestImageBadDigest(t *testing.T) {
+	for _, d := range []string{"md5:abc", "sha256:abc", "sha256:" + strings.Repeat("a", 63), "sha256:" + strings.Repeat("a", 65),
+		"sha256:" + strings.Repeat("g", 64), "sha256:" + strings.Repeat("A", 64), ""} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.Write([]byte(`{"token":"t"}`))
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", d)
+		}))
+		if ref, err := (Images{Base: srv.URL}).Image(context.Background(), "2.338.2"); err == nil {
+			t.Errorf("the digest %q accepted: %s", d, ref)
+		}
+		srv.Close()
+	}
+}
+
+// The manifest's request, which carries the pull token, isn't followed to
+// another host either: that host could answer a digest of its choosing.
+func TestManifestRedirectElsewhereRefused(t *testing.T) {
+	var otherSeen int
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherSeen++
+		w.Header().Set("Docker-Content-Digest", "sha256:"+strings.Repeat("e", 64))
+	}))
+	defer other.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
 			w.Write([]byte(`{"token":"t"}`))
 			return
 		}
-		w.Header().Set("Docker-Content-Digest", "md5:abc")
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
 	}))
 	defer srv.Close()
-	if _, err := (Images{Base: srv.URL}).Image(context.Background(), "2.338.2"); err == nil {
-		t.Fatal("an odd digest accepted")
+	if ref, err := (Images{Base: srv.URL}).Image(context.Background(), "2.338.2"); !errors.Is(err, ErrOtherHost) {
+		t.Fatalf("%q %v", ref, err)
+	}
+	if otherSeen != 0 {
+		t.Fatal("the other host was asked")
 	}
 }

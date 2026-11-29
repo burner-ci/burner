@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/burner-ci/burner/internal/env"
 )
@@ -18,32 +20,77 @@ import (
 // objects by kind and exact name. It records every command, and fails a test
 // that lists, filters or prunes.
 type fakeDocker struct {
-	t        *testing.T
-	mu       sync.Mutex
-	objects  map[string]object // "container/name" or "network/name"
-	calls    [][]string
-	envs     [][]string
-	failRun  string // a command (args[0]) that fails
-	execCode int
-	next     int
+	t       *testing.T
+	mu      sync.Mutex
+	objects map[string]object // "container/name" or "network/name"
+	calls   [][]string
+	envs    [][]string
+	failRun string // a command (args[0], or args[0]+" "+args[1]) that fails
+	// failWith is the stderr of failRun; empty is "boom".
+	failWith string
+	// rules is what iptables -S answers in the holder; empty is the listing
+	// burner's rule makes, written out here by hand.
+	rules     string
+	ipv6      string              // disable_ipv6 in the holder; empty is "1"
+	execCode  int                 // the command's own exit code
+	execLost  bool                // docker exec fails and the wrapper writes nothing
+	execBlock bool                // docker exec runs until its context ends
+	stderr    string              // what the command writes on stderr
+	state     string              // the job container's state; empty is running
+	killed    bool                // a kill -KILL -1 ran in the job's container
+	holderTag string              // what the holder's tag points to; empty is burner's holder
+	before    func(args []string) // called first, for each command
+	streams   bool                // docker exec writes stdout and stderr at once, as the real one's two copiers do
+	next      int
 }
 
 func newFake(t *testing.T) *fakeDocker {
 	return &fakeDocker{t: t, objects: map[string]object{}}
 }
 
-func (f *fakeDocker) Run(_ context.Context, args, extra []string, _ io.Reader, stdout io.Writer) (string, error) {
+// Section 10's list, written out again: a range taken out of the code's list
+// fails the tests.
+var wantBlocked = []string{
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+	"192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
+	"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
+	"168.63.129.16/32",
+}
+
+func handListing() string {
+	l := "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT ACCEPT\n-A INPUT -i lo -j ACCEPT\n" +
+		"-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A OUTPUT -o lo -j ACCEPT\n"
+	for _, n := range wantBlocked {
+		l += "-A OUTPUT -d " + n + " -j REJECT --reject-with icmp-port-unreachable\n"
+	}
+	return l
+}
+
+const holderID = "sha256:136c4d8c71689e227ed8f3c658c1d3d748d03002b24028865574ef9e24f4d263"
+
+func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader, stdout, stderr io.Writer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, args)
 	f.envs = append(f.envs, extra)
+	if f.before != nil {
+		f.before(args)
+	}
+	if err := ctx.Err(); err != nil && !(args[0] == "exec" && f.execBlock) {
+		return err // as exec.CommandContext: a command with its context ended doesn't run
+	}
 	for _, a := range args {
 		if a == "prune" || a == "ls" || a == "ps" || strings.HasPrefix(a, "--filter") {
 			f.t.Errorf("docker %v: burner never lists, filters or prunes", args)
 		}
 	}
 	if args[0] == f.failRun || (len(args) > 1 && args[0]+" "+args[1] == f.failRun) {
-		return "boom", errors.New("exit status 1")
+		msg := f.failWith
+		if msg == "" {
+			msg = "boom"
+		}
+		fmt.Fprintln(stderr, msg)
+		return errors.New("exit status 1")
 	}
 	label := func(a []string) string {
 		for i := range a {
@@ -62,17 +109,34 @@ func (f *fakeDocker) Run(_ context.Context, args, extra []string, _ io.Reader, s
 		return ""
 	}
 	newID := func() string { f.next++; return fmt.Sprintf("%064x", f.next) }
+	exitFile := ""
+	for i, a := range args {
+		if a == "--env" && strings.HasPrefix(args[i+1], "BURNER_EXIT_FILE=") {
+			exitFile = args[i+1]
+		}
+	}
 	switch {
+	case args[0] == "image" && args[1] == "inspect" && args[len(args)-1] == HolderImage():
+		if f.holderTag != "" {
+			fmt.Fprintln(stdout, f.holderTag)
+		} else {
+			fmt.Fprintln(stdout, holderID+"|holder")
+		}
 	case args[0] == "container" && args[1] == "inspect" && strings.Contains(args[3], ".Config.Labels"),
 		args[0] == "network" && args[1] == "inspect":
 		kind, name := args[0], args[len(args)-1]
 		o, ok := f.objects[kind+"/"+name]
 		if !ok {
-			return "Error: No such " + kind + ": " + name, errors.New("exit status 1")
+			fmt.Fprintln(stderr, "Error: No such "+kind+": "+name)
+			return errors.New("exit status 1")
 		}
 		fmt.Fprintf(stdout, "%s|%s\n", o.id, o.label)
 	case args[0] == "container" && args[1] == "inspect":
-		fmt.Fprintln(stdout, "running")
+		if f.state != "" {
+			fmt.Fprintln(stdout, f.state)
+		} else {
+			fmt.Fprintln(stdout, "running")
+		}
 	case args[0] == "network" && args[1] == "create":
 		f.objects["network/"+args[len(args)-1]] = object{newID(), label(args)}
 	case args[0] == "network" && args[1] == "rm", args[0] == "rm":
@@ -86,16 +150,62 @@ func (f *fakeDocker) Run(_ context.Context, args, extra []string, _ io.Reader, s
 		id := newID()
 		f.objects["container/"+nameOf(args)] = object{id, label(args)}
 		fmt.Fprintln(stdout, id)
-	case args[0] == "exec" && args[1] != "--interactive" && strings.HasSuffix(args[1], "-holder"):
-		if args[2] == "iptables" {
-			fmt.Fprint(stdout, RuleScript()) // contains every "-d n -j REJECT"
+	case args[0] == "exec" && strings.HasSuffix(args[1], "-holder"):
+		switch {
+		case args[2] == "iptables" && args[4] == "-S":
+			if f.rules != "" {
+				fmt.Fprint(stdout, f.rules)
+			} else {
+				fmt.Fprint(stdout, handListing())
+			}
+		case args[2] == "cat":
+			if f.ipv6 != "" {
+				fmt.Fprintln(stdout, f.ipv6)
+			} else {
+				fmt.Fprintln(stdout, "1")
+			}
 		}
+	case args[0] == "exec" && slices.Contains(args, "kill -KILL -1 2>/dev/null; true"):
+		f.killed = true
+	case args[0] == "exec" && slices.Contains(args, "burner-exit"):
+		if f.execLost {
+			fmt.Fprintln(stderr, "cat: can't open: No such file or directory")
+			return errors.New("exit status 1")
+		}
+		fmt.Fprintln(stdout, f.execCode)
 	case args[0] == "exec":
+		if exitFile == "" {
+			f.t.Errorf("an exec without the wrapper's exit file: %v", args)
+		}
+		fmt.Fprint(stderr, f.stderr)
+		if f.streams {
+			var wg sync.WaitGroup
+			for _, w := range []io.Writer{stdout, stderr} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 500 {
+						fmt.Fprintln(w, "line")
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		if f.execBlock {
+			f.mu.Unlock()
+			<-ctx.Done()
+			f.mu.Lock()
+			return ctx.Err()
+		}
+		if f.execLost {
+			fmt.Fprintln(stderr, "Error response from daemon: OCI runtime exec failed")
+			return errors.New("exit status 126")
+		}
 		if f.execCode != 0 {
-			return "", &exec.ExitError{}
+			return &exec.ExitError{}
 		}
 	}
-	return "", nil
+	return nil
 }
 
 func (f *fakeDocker) put(kind, name, id, label string) { f.objects[kind+"/"+name] = object{id, label} }
@@ -124,6 +234,17 @@ func TestTemplatesByDigestOnly(t *testing.T) {
 	}
 }
 
+func TestBlockedIsSection10(t *testing.T) {
+	if !slices.Equal(blocked, wantBlocked) {
+		t.Fatalf("blocked: %v", blocked)
+	}
+	for _, n := range wantBlocked {
+		if !strings.Contains(RuleScript(), "-A OUTPUT -d "+n+" -j REJECT\n") {
+			t.Errorf("the holder's script doesn't refuse %s", n)
+		}
+	}
+}
+
 func TestCreateAndDestroy(t *testing.T) {
 	f := newFake(t)
 	d := New(Options{Docker: f})
@@ -137,10 +258,20 @@ func TestCreateAndDestroy(t *testing.T) {
 			t.Fatalf("%s: %+v", k, f.objects[k])
 		}
 	}
+	netw := strings.Join(f.ran("network", "create")[0], " ")
+	if !strings.Contains(netw, "enable_icc=false") {
+		t.Errorf("the network lets containers talk: %s", netw)
+	}
+	holder := strings.Join(f.ran("run")[0], " ")
+	for _, want := range []string{"--pull never", " " + holderID + " ", "--sysctl net.ipv6.conf.all.disable_ipv6=1", "--restart no"} {
+		if !strings.Contains(holder, want) {
+			t.Errorf("the holder lacks %q: %s", want, holder)
+		}
+	}
 	job := f.ran("create")[0]
 	joined := strings.Join(job, " ")
 	for _, want := range []string{"--network container:" + h + "-holder", "--cap-drop NET_RAW", "--cap-drop NET_ADMIN",
-		"--memory 4g", "--cpus 2", "--restart no"} {
+		"--memory 4g", "--cpus 2", "--restart no", "--user runner", "--pull never", "-c " + pid1} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("job container lacks %q: %s", want, joined)
 		}
@@ -157,9 +288,13 @@ func TestCreateAndDestroy(t *testing.T) {
 		t.Fatalf("left: %+v", f.objects)
 	}
 	// Removed by the IDs inspected, not by name.
-	for _, c := range append(f.ran("rm"), f.ran("network", "rm")...) {
+	rms := append(f.ran("rm"), f.ran("network", "rm")...)
+	for _, c := range rms {
 		if last := c[len(c)-1]; len(last) != 64 {
 			t.Errorf("removed by %q, not by ID", last)
+		}
+		if c[0] == "rm" && !slices.Contains(c, "--volumes") {
+			t.Errorf("removed without its volumes: %v", c)
 		}
 	}
 	if err := d.Destroy(context.Background(), h, id); err != nil {
@@ -167,13 +302,50 @@ func TestCreateAndDestroy(t *testing.T) {
 	}
 }
 
+// Only Docker saying this object doesn't exist is "gone": any other failure
+// leaves it owed.
+func TestOnlyNoSuchIsGone(t *testing.T) {
+	h := "burner-linux-abcdefghij"
+	for _, msg := range []string{
+		`context "x" not found`,
+		"Error: No such container: burner-linux-other",
+		"Cannot connect to the Docker daemon. Is the docker daemon running? No such file or directory",
+		"Error response from daemon: No such container: " + h + "\nand something else",
+	} {
+		f := newFake(t)
+		f.put("container", h, strings.Repeat("a", 64), h)
+		f.failRun, f.failWith = "container inspect", msg
+		d := New(Options{Docker: f})
+		if found, err := d.Find(context.Background(), h); err == nil {
+			t.Errorf("%q: find says %v with no error", msg, found)
+		}
+		if err := d.Destroy(context.Background(), h, ""); err == nil {
+			t.Errorf("%q: destroy says done", msg)
+		}
+	}
+	for kind, msgs := range map[string][]string{
+		"container": {"Error: No such container: " + h, "Error response from daemon: No such container: " + h, "Error: No such object: " + h},
+		"network":   {"Error: No such network: " + h, "Error response from daemon: network " + h + " not found"},
+	} {
+		for _, msg := range msgs {
+			if !notFound(&dockerError{stderr: msg}, kind, h) {
+				t.Errorf("%s: %q not read as gone", kind, msg)
+			}
+		}
+	}
+	if notFound(&dockerError{stderr: "Error response from daemon: container " + h + " not found"}, "container", h) {
+		t.Error("a container 'not found' form taken as gone")
+	}
+}
+
 func TestDestroyLeavesOthersAlone(t *testing.T) {
 	f := newFake(t)
 	d := New(Options{Docker: f})
 	h := "burner-linux-abcdefghij"
-	f.put("container", h, "aaa", "")                     // someone else's, with our name
-	f.put("container", h+"-holder", "bbb", "burner-x-2") // another instance's label
-	f.put("network", h, "ccc", h)                        // ours
+	other := func(c byte) string { return strings.Repeat(string(c), 64) }
+	f.put("container", h, other('a'), "")                     // someone else's, with our name
+	f.put("container", h+"-holder", other('b'), "burner-x-2") // another instance's label
+	f.put("network", h, other('c'), h)                        // ours
 	err := d.Destroy(context.Background(), h, "")
 	if err == nil || !strings.Contains(err.Error(), "isn't burner's") {
 		t.Fatalf("%v", err)
@@ -192,17 +364,30 @@ func TestDestroyLeavesOthersAlone(t *testing.T) {
 	}
 	// A job container with our label but another ID than the ledger's.
 	f2 := newFake(t)
-	f2.put("container", h, "ddd", h)
-	if err := New(Options{Docker: f2}).Destroy(context.Background(), h, "eee"); err == nil {
+	f2.put("container", h, other('d'), h)
+	if err := New(Options{Docker: f2}).Destroy(context.Background(), h, other('e')); err == nil {
 		t.Fatal("destroyed a container whose ID isn't the instance's")
 	}
 	if _, ok := f2.objects["container/"+h]; !ok {
 		t.Fatal("removed it")
 	}
+	// Start and Exec refuse someone else's container under our name.
+	f3 := newFake(t)
+	f3.put("container", h, other('f'), "")
+	d3 := New(Options{Docker: f3})
+	if err := d3.Start(context.Background(), h); err == nil {
+		t.Error("started someone else's container")
+	}
+	if _, err := d3.Exec(context.Background(), h, env.Command{Args: []string{"x"}}, io.Discard); err == nil {
+		t.Error("ran in someone else's container")
+	}
+	if len(f3.ran("start")) != 0 || len(f3.ran("exec")) != 0 {
+		t.Fatalf("touched it: %v", f3.calls)
+	}
 }
 
 func TestCreateFailureLeavesNothing(t *testing.T) {
-	for _, fail := range []string{"run", "create"} {
+	for _, fail := range []string{"network create", "run", "create"} {
 		f := newFake(t)
 		f.failRun = fail
 		d := New(Options{Docker: f})
@@ -212,6 +397,62 @@ func TestCreateFailureLeavesNothing(t *testing.T) {
 		if len(f.objects) != 0 {
 			t.Fatalf("%s failing: left %+v", fail, f.objects)
 		}
+	}
+	// A context that ends mid-create: the cleanup goes on all the same.
+	f := newFake(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.before = func(args []string) {
+		if args[0] == "create" {
+			cancel()
+		}
+	}
+	if _, err := New(Options{Docker: f}).Create(ctx, img, "burner-linux-abcdefghij"); err == nil {
+		t.Fatal("a cancelled create succeeded")
+	}
+	if len(f.objects) != 0 {
+		t.Fatalf("a cancelled create left %+v", f.objects)
+	}
+}
+
+// The rule is read back whole: one that also accepts, one missing a range, or
+// IPv6 left on, and no job starts.
+func TestRuleReadBackWhole(t *testing.T) {
+	cases := map[string]func(f *fakeDocker){
+		"an ACCEPT first": func(f *fakeDocker) {
+			f.rules = strings.Replace(handListing(), "-A OUTPUT -o lo -j ACCEPT\n", "-A OUTPUT -j ACCEPT\n-A OUTPUT -o lo -j ACCEPT\n", 1)
+		},
+		"a range missing": func(f *fakeDocker) {
+			f.rules = strings.Replace(handListing(), "-A OUTPUT -d 100.64.0.0/10 -j REJECT --reject-with icmp-port-unreachable\n", "", 1)
+		},
+		"INPUT open": func(f *fakeDocker) {
+			f.rules = strings.Replace(handListing(), "-P INPUT DROP", "-P INPUT ACCEPT", 1)
+		},
+		"IPv6 on": func(f *fakeDocker) { f.ipv6 = "0" },
+	}
+	for name, set := range cases {
+		f := newFake(t)
+		set(f)
+		_, err := New(Options{Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij")
+		if err == nil || !strings.Contains(err.Error(), "doesn't start") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if len(f.ran("create")) != 0 {
+			t.Errorf("%s: the job's container was made", name)
+		}
+	}
+}
+
+// The holder runs by the ID of burner's holder image, never by its tag, and an
+// image under that tag that isn't burner's is refused.
+func TestHolderByID(t *testing.T) {
+	f := newFake(t)
+	f.holderTag = "sha256:" + strings.Repeat("9", 64) + "|"
+	if _, err := New(Options{Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
+		t.Fatal("ran a holder image that isn't burner's")
+	}
+	if len(f.ran("run")) != 0 {
+		t.Fatal("it ran")
 	}
 }
 
@@ -225,32 +466,129 @@ func TestExecKeepsValuesOffTheCommandLine(t *testing.T) {
 		Env: map[string]string{"ACTIONS_RUNNER_INPUT_JITCONFIG": "c2VjcmV0"}}, &out); err != nil {
 		t.Fatal(err)
 	}
-	c := f.calls[len(f.calls)-1]
+	c := f.ran("exec", "--user", "runner")[0]
 	if strings.Contains(strings.Join(c, " "), "c2VjcmV0") {
 		t.Fatalf("the value is on docker's command line: %v", c)
 	}
 	if !strings.Contains(strings.Join(c, " "), "--env ACTIONS_RUNNER_INPUT_JITCONFIG") {
 		t.Fatalf("the name isn't passed: %v", c)
 	}
-	if e := f.envs[len(f.envs)-1]; len(e) != 1 || e[0] != "ACTIONS_RUNNER_INPUT_JITCONFIG=c2VjcmV0" {
+	if e := f.envs[slices.IndexFunc(f.calls, func(x []string) bool { return slices.Equal(x, c) })]; len(e) != 1 || e[0] != "ACTIONS_RUNNER_INPUT_JITCONFIG=c2VjcmV0" {
 		t.Fatalf("docker's own environment: %v", e)
 	}
-	if _, err := d.Exec(context.Background(), h, env.Command{Args: []string{"x"}, Env: map[string]string{"A=B": "c"}}, &out); err == nil {
-		t.Fatal("an invalid name passed")
+	for _, name := range []string{"A=B", "PATH", "HOME", "DOCKER_HOST", "docker_context", "BURNER_EXIT_FILE"} {
+		if _, err := d.Exec(context.Background(), h, env.Command{Args: []string{"x"}, Env: map[string]string{name: "c"}}, &out); err == nil {
+			t.Errorf("the name %q passed", name)
+		}
 	}
 	if _, err := d.Exec(context.Background(), "burner-linux-nosuchthing", env.Command{Args: []string{"x"}}, &out); err == nil {
 		t.Fatal("exec in a missing instance")
 	}
 }
 
+// Exec's exit code is the command's own, read from what its wrapper wrote;
+// when there is none, the outcome isn't known: ErrNoExitCode, never a number.
+// The command's stderr reaches out.
+func TestExecExitCodes(t *testing.T) {
+	h := "burner-linux-abcdefghij"
+	setup := func() (*fakeDocker, *Docker) {
+		f := newFake(t)
+		f.put("container", h, strings.Repeat("a", 64), h)
+		return f, New(Options{Docker: f})
+	}
+	for _, want := range []int{0, 1, 7, 125, 126, 127, 137} {
+		f, d := setup()
+		f.execCode = want
+		f.stderr = "warning: something\n"
+		var out bytes.Buffer
+		code, err := d.Exec(context.Background(), h, env.Command{Args: []string{"x"}}, &out)
+		if err != nil || code != want {
+			t.Errorf("exit %d: %d %v", want, code, err)
+		}
+		if !strings.Contains(out.String(), "warning: something") {
+			t.Errorf("stderr didn't reach the output: %q", out.String())
+		}
+	}
+	f, d := setup()
+	f.execLost = true
+	if code, err := d.Exec(context.Background(), h, env.Command{Args: []string{"x"}}, io.Discard); !errors.Is(err, env.ErrNoExitCode) || code != -1 {
+		t.Errorf("no exit code written: %d %v", code, err)
+	}
+	f, d = setup()
+	f.state = "exited"
+	if _, err := d.Exec(context.Background(), h, env.Command{Args: []string{"x"}}, io.Discard); !errors.Is(err, env.ErrNoExitCode) {
+		t.Errorf("a stopped instance: %v", err)
+	}
+	if len(f.ran("exec")) != 0 {
+		t.Error("ran in a stopped instance")
+	}
+}
+
+// stdout and stderr reach out whole, though written at once.
+func TestExecStreamsTogether(t *testing.T) {
+	h := "burner-linux-abcdefghij"
+	f := newFake(t)
+	f.put("container", h, strings.Repeat("a", 64), h)
+	f.streams = true
+	var out bytes.Buffer
+	if _, err := New(Options{Docker: f}).Exec(context.Background(), h, env.Command{Args: []string{"x"}}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(out.String(), "line\n"); n != 1000 {
+		t.Fatalf("%d lines of 1000", n)
+	}
+}
+
+// A cancelled Exec kills what it started in the instance.
+func TestCancelledExecKills(t *testing.T) {
+	h := "burner-linux-abcdefghij"
+	f := newFake(t)
+	f.put("container", h, strings.Repeat("a", 64), h)
+	f.execBlock = true
+	d := New(Options{Docker: f})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.Exec(ctx, h, env.Command{Args: []string{"sleep", "300"}}, io.Discard); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.killed {
+		t.Fatal("the command was left running")
+	}
+}
+
 func TestBadHandles(t *testing.T) {
 	d := New(Options{Docker: newFake(t)})
-	for _, h := range []string{"", "Burner", "a b", "../x", "-x", strings.Repeat("a", 64)} {
+	for _, h := range []string{"", "Burner", "a b", "../x", "-x", "burner-", strings.Repeat("a", 64),
+		"deadbeef", "abc123", "burner-" + strings.Repeat("a", 60)} {
 		if _, err := d.Find(context.Background(), h); err == nil {
 			t.Errorf("find %q", h)
 		}
 		if err := d.Destroy(context.Background(), h, ""); err == nil {
 			t.Errorf("destroy %q", h)
+		}
+		if _, err := d.Create(context.Background(), img, h); err == nil {
+			t.Errorf("create %q", h)
+		}
+	}
+}
+
+// Docker's answer to a create is an ID, or the create failed.
+func TestCreateChecksTheID(t *testing.T) {
+	f := newFake(t)
+	f.next = -1 << 40 // makes the next "ID" a negative number's hex: not 64 hex digits
+	if _, err := New(Options{Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
+		t.Fatal("a non-ID taken")
+	}
+}
+
+// What the docker command takes of burner's environment, a command's own
+// environment can't set: it would reach the docker command too.
+func TestCLIEnvironmentIsReserved(t *testing.T) {
+	for _, k := range cliEnv {
+		if !reservedEnv(k) {
+			t.Errorf("%s reaches the docker command, but a command's environment could set it", k)
 		}
 	}
 }

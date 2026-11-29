@@ -14,7 +14,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"runtime"
@@ -152,8 +154,12 @@ func TestRunnerImageLifecycle(t *testing.T) {
 // from a control container without the rule (it must be reachable there, or
 // the case is inconclusive and says so) and from a job behind the rule (it must
 // be refused). The internet must work behind the rule.
+// alpine is the environment for tests whose template is the holder's own
+// image: Alpine, with root as its only account.
+func alpine() *Docker { return New(Options{User: "root"}) }
+
 func TestNetworkRule(t *testing.T) {
-	d := New(Options{})
+	d := alpine()
 	img := holderImageID(t, d)
 	h := instance(t, d, img)
 
@@ -226,6 +232,7 @@ func TestNetworkRule(t *testing.T) {
 		{"the LAN gateway", lanGW, lanGW, []string{"53", "80", "443"}},
 		{"another container", tgtIP, tgtIP, []string{"8080"}},
 		{"the cloud metadata address", "169.254.169.254", "169.254.169.254", []string{"80"}},
+		{"Azure's host address", "168.63.129.16", "168.63.129.16", []string{"80", "32526"}},
 	}
 	for _, tg := range targets {
 		if tg.jobHost == "" {
@@ -274,7 +281,7 @@ func TestNetworkRule(t *testing.T) {
 // Root in the job can't undo the rule: no NET_ADMIN, no NET_RAW, and the
 // attempt changes nothing.
 func TestRootCantUndoTheRule(t *testing.T) {
-	d := New(Options{})
+	d := alpine()
 	img := holderImageID(t, d)
 	h := instance(t, d, img)
 	code, caps := run(t, d, h, "root", "grep CapEff /proc/self/status | cut -f2")
@@ -301,19 +308,27 @@ func TestRootCantUndoTheRule(t *testing.T) {
 	}
 }
 
-// If the rule can't be put in place, or only in part, the job doesn't start
-// and nothing is left.
+// If the rule can't be put in place, or only in part, or with more than it
+// should have, or with IPv6 left on, the job doesn't start and nothing is left.
 func TestNoRuleNoJob(t *testing.T) {
-	base := New(Options{})
+	base := alpine()
 	img := holderImageID(t, base)
-	partial := strings.Replace(RuleScript(), "iptables -w -A OUTPUT -d 169.254.0.0/16 -j REJECT\n", "", 1)
-	for name, script := range map[string]string{
-		"fails":   "echo no firewall here >&2; exit 3",
-		"partial": partial,
-		"no ipv6 off": strings.Replace(RuleScript(), "[ \"$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)\" = 1 ]\n",
-			"echo 0 > /dev/null; [ 0 = 1 ]\n", 1),
-	} {
-		d := New(Options{HolderScript: script, ReadyTimeout: 15 * time.Second})
+	ready := "touch /run/burner-ready\n"
+	v6check := "[ \"$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)\" = 1 ]\n"
+	cases := map[string]Options{
+		"fails":          {HolderScript: "echo no firewall here >&2; exit 3"},
+		"partial":        {HolderScript: strings.Replace(RuleScript(), "iptables -w -A OUTPUT -d 169.254.0.0/16 -j REJECT\n", "", 1)},
+		"an ACCEPT more": {HolderScript: strings.Replace(RuleScript(), ready, "iptables -w -I OUTPUT 1 -j ACCEPT\n"+ready, 1)},
+		// IPv6 left on, and the script doesn't check it: Create's own
+		// read-back must.
+		"IPv6 on": {HolderScript: strings.Replace(RuleScript(), v6check, "", 1), noIPv6Sysctl: true},
+	}
+	for name, o := range cases {
+		if !strings.Contains(RuleScript(), v6check) || !strings.Contains(RuleScript(), ready) {
+			t.Fatal("the script changed: fix the cases")
+		}
+		o.User, o.ReadyTimeout = "root", 15*time.Second
+		d := New(o)
 		h := handle(t)
 		t.Cleanup(func() { cleanup(t, base, h) })
 		_, err := d.Create(ctx, img, h)
@@ -327,13 +342,90 @@ func TestNoRuleNoJob(t *testing.T) {
 		if left := leftOf(t, h); left != "" {
 			t.Errorf("%s: left behind: %s", name, left)
 		}
+		t.Logf("%s: %v", name, err)
+	}
+}
+
+// Exec tells the command's own exit code, signal deaths included, and sends
+// its stderr to the output; a command whose outcome can't be known is
+// ErrNoExitCode.
+func TestExecOutcomes(t *testing.T) {
+	d := alpine()
+	img := holderImageID(t, d)
+	h := instance(t, d, img)
+	for script, want := range map[string]int{"exit 0": 0, "exit 7": 7, "no-such-command": 127, "kill -9 $$": 137, "exit 125": 125} {
+		var out bytes.Buffer
+		code, err := d.Exec(ctx, h, env.Command{Args: []string{"sh", "-c", "echo to-stderr >&2; " + script}}, &out)
+		if err != nil || code != want {
+			t.Errorf("%q: %d %v", script, code, err)
+		}
+		if !strings.Contains(out.String(), "to-stderr") {
+			t.Errorf("%q: stderr didn't reach the output: %q", script, out.String())
+		}
+	}
+	var out bytes.Buffer
+	if code, err := d.Exec(ctx, h, env.Command{Args: []string{"true"}, Dir: "/nonexistent"}, &out); !errors.Is(err, env.ErrNoExitCode) {
+		t.Errorf("docker exec failing (no such directory): %d %v", code, err)
+	} else {
+		t.Logf("docker failing: %v", err)
+	}
+	if code, err := d.Exec(ctx, h, env.Command{Args: []string{"true"}, User: "nosuchuser"}, &out); !errors.Is(err, env.ErrNoExitCode) {
+		t.Errorf("docker exec failing (no such user): %d %v", code, err)
+	}
+	if _, err := sh(t, "stop", "--time", "1", h); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := d.Exec(ctx, h, env.Command{Args: []string{"true"}}, &out); !errors.Is(err, env.ErrNoExitCode) {
+		t.Errorf("a stopped instance: %d %v", code, err)
+	}
+}
+
+// A cancelled Exec leaves nothing it started running, and the instance runs on.
+func TestCancelledExecStopsTheCommand(t *testing.T) {
+	d := alpine()
+	img := holderImageID(t, d)
+	h := instance(t, d, img)
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := d.Exec(cctx, h, env.Command{Args: []string{"sh", "-c", "sleep 301 & sleep 302"}}, io.Discard)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 20*time.Second {
+		t.Fatalf("took %s", time.Since(start))
+	}
+	code, ps := run(t, d, h, "", "ps -o args")
+	if code != 0 || strings.Contains(ps, "sleep 30") {
+		t.Fatalf("still running after the cancel:\n%s", ps)
+	}
+	if state, _ := sh(t, "container", "inspect", "--format", "{{.State.Status}}", h); state != "running" {
+		t.Fatalf("the instance is %s", state)
+	}
+}
+
+// What a job leaves behind is reaped: PID 1 waits for it.
+func TestZombiesReaped(t *testing.T) {
+	d := alpine()
+	img := holderImageID(t, d)
+	h := instance(t, d, img)
+	// Orphans: their parent exits at once, they end a moment later.
+	if code, out := run(t, d, h, "", "for i in 1 2 3 4 5; do (sleep 0.2 &); done"); code != 0 {
+		t.Fatal(out)
+	}
+	time.Sleep(2 * time.Second)
+	_, stat := run(t, d, h, "", "ps -o stat,args")
+	for _, l := range strings.Split(stat, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "Z") {
+			t.Fatalf("a zombie:\n%s", stat)
+		}
 	}
 }
 
 // A container with an instance's name but not its label is someone else's: it
 // is reported and left alone.
 func TestSomeoneElsesNameIsLeftAlone(t *testing.T) {
-	d := New(Options{})
+	d := alpine()
 	img := holderImageID(t, d)
 	h := handle(t)
 	if out, err := sh(t, "run", "--detach", "--name", h, "--entrypoint", "sleep", img, "300"); err != nil {

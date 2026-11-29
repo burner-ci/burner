@@ -5,6 +5,7 @@ package env
 
 import (
 	"context"
+	"errors"
 	"io"
 )
 
@@ -26,6 +27,11 @@ type Command struct {
 	Dir   string
 	Stdin io.Reader
 }
+
+// ErrNoExitCode is a command whose own exit code isn't known: the backend
+// couldn't run it, or lost it. What went wrong is the instance's, not the
+// job's.
+var ErrNoExitCode = errors.New("the command's exit code isn't known")
 
 // Environment is one kind of instance (section 5). Every instance is named by a
 // handle the engine chose and wrote in the ledger before the instance was made;

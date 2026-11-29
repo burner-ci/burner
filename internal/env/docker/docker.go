@@ -13,6 +13,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -23,7 +24,9 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/burner-ci/burner/internal/env"
@@ -40,11 +43,28 @@ const (
 // 2026-11-29.
 const AlpineRef = "docker.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 
-// The addresses a job may not reach (section 10): everything that isn't public.
+// The addresses a job may not reach (section 10): everything that isn't
+// public, and Azure's host address, which is public but answers only the
+// machine it runs on.
 var blocked = []string{
 	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
 	"192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
 	"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
+	"168.63.129.16/32",
+}
+
+// ruleListing is the rule as `iptables -S` prints it once in place: all of the
+// filter table, and nothing else.
+func ruleListing() string {
+	var b strings.Builder
+	b.WriteString("-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT ACCEPT\n")
+	b.WriteString("-A INPUT -i lo -j ACCEPT\n")
+	b.WriteString("-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n")
+	b.WriteString("-A OUTPUT -o lo -j ACCEPT\n")
+	for _, n := range blocked {
+		fmt.Fprintf(&b, "-A OUTPUT -d %s -j REJECT --reject-with icmp-port-unreachable\n", n)
+	}
+	return b.String()
 }
 
 // RuleScript is what the holder runs: the firewall first, and only then the
@@ -72,17 +92,27 @@ type Options struct {
 	Memory    string // --memory, e.g. "4g"
 	CPUs      string // --cpus, e.g. "2"
 	PidsLimit int
+	// User is the account the job's container runs as, and commands with it:
+	// the runner image's "runner" unless set.
+	User string
 	// HolderScript replaces RuleScript, for tests that need it to fail.
 	HolderScript string
 	// ReadyTimeout bounds the wait for the holder's rule.
 	ReadyTimeout time.Duration
 	// Docker runs the docker CLI; nil is the real one.
 	Docker Runner
+
+	// noIPv6Sysctl leaves IPv6 on in the holder, for the test that proves no
+	// job starts then.
+	noIPv6Sysctl bool
 }
 
 // Docker is the environment.
 type Docker struct {
 	o Options
+
+	mu       sync.Mutex
+	holderID string // the holder image's ID, as Ready found or built it
 }
 
 var _ env.Environment = (*Docker)(nil)
@@ -97,6 +127,9 @@ func New(o Options) *Docker {
 	}
 	if o.PidsLimit == 0 {
 		o.PidsLimit = 4096
+	}
+	if o.User == "" {
+		o.User = "runner"
 	}
 	if o.HolderScript == "" {
 		o.HolderScript = RuleScript()
@@ -113,32 +146,67 @@ func New(o Options) *Docker {
 // Runner runs one docker command. extraEnv reaches the docker process only
 // (for docker exec -e NAME, whose value it takes from there), never argv.
 type Runner interface {
-	Run(ctx context.Context, args []string, extraEnv []string, stdin io.Reader, stdout io.Writer) (stderr string, err error)
+	Run(ctx context.Context, args []string, extraEnv []string, stdin io.Reader, stdout, stderr io.Writer) error
+}
+
+// cliEnv is what the docker command gets of burner's environment.
+var cliEnv = []string{"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"}
+
+// reservedEnv is a name a command's environment can't take: the docker
+// command would read it as its own, and go to another daemon or elsewhere.
+func reservedEnv(name string) bool {
+	u := strings.ToUpper(name)
+	return u == "PATH" || u == "HOME" || strings.HasPrefix(u, "DOCKER_")
 }
 
 // CLI is the docker command, run with a short, explicit environment.
 type CLI struct{}
 
-func (CLI) Run(ctx context.Context, args []string, extraEnv []string, stdin io.Reader, stdout io.Writer) (string, error) {
+func (CLI) Run(ctx context.Context, args []string, extraEnv []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
-	for _, k := range []string{"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"} {
+	for _, k := range cliEnv {
 		if v, ok := os.LookupEnv(k); ok {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdin = stdin
-	var errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = stdout, &errOut
-	err := cmd.Run()
-	return errOut.String(), err
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	return cmd.Run()
+}
+
+// tail keeps the last bytes written to it, for an error message.
+type tail struct {
+	b   []byte
+	max int
+}
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = append(t.b[:0], t.b[len(t.b)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tail) String() string { return string(t.b) }
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 func (d *Docker) run(ctx context.Context, args ...string) (string, error) {
 	var out bytes.Buffer
-	errOut, err := d.o.Docker.Run(ctx, args, nil, nil, &out)
-	if err != nil {
-		return "", &dockerError{args: args, stderr: strings.TrimSpace(errOut), err: err}
+	errOut := &tail{max: 4096}
+	if err := d.o.Docker.Run(ctx, args, nil, nil, &out, errOut); err != nil {
+		return "", &dockerError{args: args, stderr: strings.TrimSpace(errOut.String()), err: err}
 	}
 	return strings.TrimSpace(out.String()), nil
 }
@@ -159,12 +227,31 @@ func (e *dockerError) Error() string {
 
 func (e *dockerError) Unwrap() error { return e.err }
 
-func notFound(err error) bool {
+// notFound is Docker saying that this object, by this name or ID, doesn't
+// exist: its whole answer, and nothing else. Any other failure (Docker not
+// answering, a context or a daemon that isn't there) leaves the object owed.
+func notFound(err error, kind, name string) bool {
 	var de *dockerError
-	return errors.As(err, &de) && (strings.Contains(de.stderr, "No such") || strings.Contains(de.stderr, "not found"))
+	if !errors.As(err, &de) {
+		return false
+	}
+	msg := strings.TrimPrefix(strings.TrimPrefix(de.stderr, "Error: "), "Error response from daemon: ")
+	switch msg {
+	case "No such " + kind + ": " + name, "No such object: " + name:
+		return true
+	case kind + " " + name + " not found": // docker network inspect and rm, before 25
+		return kind == "network"
+	}
+	return false
 }
 
-var handleRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+// A handle is the ledger's prefix, a hyphen and a random part: never all hex
+// digits, so Docker can't take it for the prefix of another object's ID.
+var handleRE = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)+$`)
+
+func validHandle(h string) bool { return len(h) <= 63 && handleRE.MatchString(h) }
+
+var idRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func holderName(h string) string { return h + "-holder" }
 
@@ -175,7 +262,7 @@ func HolderImage() string {
 	return "burner-holder:" + hex.EncodeToString(sum[:])[:12]
 }
 
-const holderDockerfile = "FROM " + AlpineRef + "\nRUN apk add --no-cache iptables ip6tables\n"
+const holderDockerfile = "FROM " + AlpineRef + "\nRUN apk add --no-cache iptables\n"
 
 // Profile says what a linux container is.
 func (d *Docker) Profile(template string) (env.Profile, error) {
@@ -186,7 +273,7 @@ func (d *Docker) Profile(template string) (env.Profile, error) {
 	if arch == "" {
 		return env.Profile{}, fmt.Errorf("no runner for this machine's architecture (%s)", runtime.GOARCH)
 	}
-	return env.Profile{OS: "Linux", Arch: arch, Pool: "linux", User: "runner", RunnerDir: "/home/runner",
+	return env.Profile{OS: "Linux", Arch: arch, Pool: "linux", User: d.o.User, RunnerDir: "/home/runner",
 		Shell: []string{"bash", "-lc"}}, nil
 }
 
@@ -208,7 +295,7 @@ func (d *Docker) Ready(ctx context.Context, template string) error {
 		return fmt.Errorf("Docker doesn't answer: %w", err)
 	}
 	if _, err := d.run(ctx, "image", "inspect", "--format", "{{.Id}}", template); err != nil {
-		if !notFound(err) {
+		if !notFound(err, "image", template) {
 			return err
 		}
 		// Pulled by digest: Docker checks what it gets against it.
@@ -216,18 +303,44 @@ func (d *Docker) Ready(ctx context.Context, template string) error {
 			return fmt.Errorf("the runner image %s can't be had: %w", template, err)
 		}
 	}
-	if _, err := d.run(ctx, "image", "inspect", "--format", "{{.Id}}", HolderImage()); err != nil {
-		if !notFound(err) {
+	if _, err := d.holder(ctx); err != nil {
+		if !notFound(err, "image", HolderImage()) {
 			return err
 		}
 		var out bytes.Buffer
-		errOut, err := d.o.Docker.Run(ctx, []string{"build", "--quiet", "--label", LabelImage + "=holder",
-			"--tag", HolderImage(), "-"}, nil, strings.NewReader(holderDockerfile), &out)
-		if err != nil {
-			return fmt.Errorf("the firewall holder's image can't be built: %v: %s", err, strings.TrimSpace(errOut))
+		errOut := &tail{max: 4096}
+		if err := d.o.Docker.Run(ctx, []string{"build", "--quiet", "--label", LabelImage + "=holder",
+			"--tag", HolderImage(), "-"}, nil, strings.NewReader(holderDockerfile), &out, errOut); err != nil {
+			return fmt.Errorf("the firewall holder's image can't be built: %v: %s", err, strings.TrimSpace(errOut.String()))
+		}
+		if _, err := d.holder(ctx); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// holder finds the holder image and remembers its ID: the holder runs by that
+// ID, never by its tag, which anything can move.
+func (d *Docker) holder(ctx context.Context) (string, error) {
+	d.mu.Lock()
+	id := d.holderID
+	d.mu.Unlock()
+	if id != "" {
+		return id, nil
+	}
+	out, err := d.run(ctx, "image", "inspect", "--format", `{{.Id}}|{{index .Config.Labels "`+LabelImage+`"}}`, HolderImage())
+	if err != nil {
+		return "", err
+	}
+	id, label, _ := strings.Cut(out, "|")
+	if !strings.HasPrefix(id, "sha256:") || !idRE.MatchString(strings.TrimPrefix(id, "sha256:")) || label != "holder" {
+		return "", fmt.Errorf("the image %s isn't burner's holder (%q)", HolderImage(), out)
+	}
+	d.mu.Lock()
+	d.holderID = id
+	d.mu.Unlock()
+	return id, nil
 }
 
 type object struct {
@@ -241,14 +354,14 @@ func (d *Docker) inspect(ctx context.Context, kind, name string) (object, bool, 
 		format = `{{.Id}}|{{index .Labels "` + LabelHandle + `"}}`
 	}
 	out, err := d.run(ctx, kind, "inspect", "--format", format, "--", name)
-	if notFound(err) {
+	if notFound(err, kind, name) {
 		return object{}, false, nil
 	}
 	if err != nil {
 		return object{}, false, err
 	}
 	id, label, ok := strings.Cut(out, "|")
-	if !ok || id == "" {
+	if !ok || !idRE.MatchString(id) {
 		return object{}, false, fmt.Errorf("docker %s inspect %s: unexpected answer %q", kind, name, out)
 	}
 	o := object{id: id, label: label}
@@ -274,7 +387,7 @@ func parts(handle string) []part {
 
 // Find says whether anything of the instance exists.
 func (d *Docker) Find(ctx context.Context, handle string) (bool, error) {
-	if !handleRE.MatchString(handle) {
+	if !validHandle(handle) {
 		return false, fmt.Errorf("invalid handle %q", handle)
 	}
 	found := false
@@ -301,7 +414,7 @@ func (d *Docker) labels(handle, role string) []string {
 // container, idle. If the rule can't be put in place, nothing is left and the
 // job doesn't start.
 func (d *Docker) Create(ctx context.Context, template, handle string) (id string, err error) {
-	if !handleRE.MatchString(handle) {
+	if !validHandle(handle) {
 		return "", fmt.Errorf("invalid handle %q", handle)
 	}
 	if err := checkTemplate(template); err != nil {
@@ -319,11 +432,17 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 	if _, err := d.run(ctx, append(args, "--", handle)...); err != nil {
 		return "", err
 	}
+	holderImage, err := d.holder(ctx)
+	if err != nil {
+		return "", fmt.Errorf("the firewall holder's image: %w", err)
+	}
 	holder := holderName(handle)
 	args = append([]string{"run", "--detach", "--name", holder, "--network", handle, "--restart", "no",
-		"--cap-add", "NET_ADMIN", "--sysctl", "net.ipv6.conf.all.disable_ipv6=1",
-		"--memory", "64m", "--pids-limit", "64"}, d.labels(handle, "holder")...)
-	args = append(args, "--entrypoint", "sh", HolderImage(), "-c", d.o.HolderScript)
+		"--pull", "never", "--cap-add", "NET_ADMIN", "--memory", "64m", "--pids-limit", "64"}, d.labels(handle, "holder")...)
+	if !d.o.noIPv6Sysctl {
+		args = append(args, "--sysctl", "net.ipv6.conf.all.disable_ipv6=1")
+	}
+	args = append(args, "--entrypoint", "sh", holderImage, "-c", d.o.HolderScript)
 	if _, err := d.run(ctx, args...); err != nil {
 		return "", fmt.Errorf("starting the firewall holder: %w", err)
 	}
@@ -336,13 +455,20 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 		"--cap-drop", "NET_RAW", "--cap-drop", "NET_ADMIN", "--restart", "no",
 		"--memory", d.o.Memory, "--cpus", d.o.CPUs, "--pids-limit", fmt.Sprint(d.o.PidsLimit)},
 		d.labels(handle, "job")...)
-	args = append(args, "--entrypoint", "sleep", template, "2147483647")
+	// PID 1 is a shell that waits: it reaps what the job leaves behind, and,
+	// being PID 1, outlives the kill that ends a cancelled command.
+	args = append(args, "--user", d.o.User, "--pull", "never", "--entrypoint", "sh", template, "-c", pid1)
 	id, err = d.run(ctx, args...)
 	if err != nil {
 		return "", fmt.Errorf("creating the job's container: %w", err)
 	}
+	if !idRE.MatchString(id) {
+		return "", fmt.Errorf("creating the job's container: Docker answered %q, not an ID", id)
+	}
 	return id, nil
 }
+
+const pid1 = `trap 'exit 0' TERM; while :; do sleep 2147483647 & wait $!; done`
 
 // waitRule waits until the holder says its rule is in place, and checks it.
 func (d *Docker) waitRule(ctx context.Context, holder string) error {
@@ -369,14 +495,21 @@ func (d *Docker) waitRule(ctx context.Context, holder string) error {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	rules, err := d.run(ctx, "exec", holder, "iptables", "-w", "-S", "OUTPUT")
+	// Read back whole: the rule, exactly, and IPv6 off. A rule that also
+	// accepts what it should refuse reads differently.
+	rules, err := d.run(ctx, "exec", holder, "iptables", "-w", "-S")
 	if err != nil {
 		return fmt.Errorf("reading the network rule back: %w", err)
 	}
-	for _, n := range blocked {
-		if !strings.Contains(rules, "-d "+n+" -j REJECT") {
-			return fmt.Errorf("the network rule is incomplete (%s isn't refused), so the job doesn't start", n)
-		}
+	if rules != strings.TrimSpace(ruleListing()) {
+		return fmt.Errorf("the network rule in place isn't burner's, so the job doesn't start:\n%s", rules)
+	}
+	v6, err := d.run(ctx, "exec", holder, "cat", "/proc/sys/net/ipv6/conf/all/disable_ipv6")
+	if err != nil {
+		return fmt.Errorf("reading IPv6's setting back: %w", err)
+	}
+	if v6 != "1" {
+		return errors.New("IPv6 is on in the instance, and the rule doesn't cover it, so the job doesn't start")
 	}
 	return nil
 }
@@ -399,10 +532,19 @@ func (d *Docker) Start(ctx context.Context, handle string) error {
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// The wrapper an Exec's command runs under: it writes the command's own exit
+// code where Exec then reads it. No code written means the command's outcome
+// isn't known, whatever docker exec's own exit code says.
+const wrapper = `"$@"; c=$?; echo $c > "$BURNER_EXIT_FILE"; exit $c`
+
 // Exec runs a command in the job's container. Its environment goes to the
 // docker process's own environment and is named, not given, on docker's
-// command line.
+// command line. stderr reaches out with stdout. A cancelled Exec kills every
+// process of the instance but its PID 1: an instance runs one job.
 func (d *Docker) Exec(ctx context.Context, handle string, c env.Command, out io.Writer) (int, error) {
+	if len(c.Args) == 0 {
+		return -1, errors.New("no command")
+	}
 	o, ok, err := d.inspect(ctx, "container", handle)
 	if err != nil {
 		return -1, err
@@ -413,16 +555,28 @@ func (d *Docker) Exec(ctx context.Context, handle string, c env.Command, out io.
 	if err := ours(o, "container", handle, handle); err != nil {
 		return -1, err
 	}
-	args := []string{"exec"}
+	state, err := d.run(ctx, "container", "inspect", "--format", "{{.State.Status}}", o.id)
+	if err != nil {
+		return -1, err
+	}
+	if state != "running" {
+		return -1, fmt.Errorf("instance %s is %s: %w", handle, state, env.ErrNoExitCode)
+	}
+	b := make([]byte, 8)
+	rand.Read(b)
+	exitFile := "/tmp/.burner-exit-" + hex.EncodeToString(b)
+	user := c.User
+	if user == "" {
+		user = d.o.User
+	}
+	args := []string{"exec", "--user", user}
 	if c.Stdin != nil {
 		args = append(args, "--interactive")
-	}
-	if c.User != "" {
-		args = append(args, "--user", c.User)
 	}
 	if c.Dir != "" {
 		args = append(args, "--workdir", c.Dir)
 	}
+	args = append(args, "--env", "BURNER_EXIT_FILE="+exitFile)
 	var extra []string
 	keys := make([]string, 0, len(c.Env))
 	for k := range c.Env {
@@ -430,30 +584,40 @@ func (d *Docker) Exec(ctx context.Context, handle string, c env.Command, out io.
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		if !envNameRE.MatchString(k) {
-			return -1, fmt.Errorf("invalid environment name %q", k)
+		if !envNameRE.MatchString(k) || reservedEnv(k) || k == "BURNER_EXIT_FILE" {
+			return -1, fmt.Errorf("the environment name %q can't be given to a command", k)
 		}
 		args = append(args, "--env", k)
 		extra = append(extra, k+"="+c.Env[k])
 	}
-	args = append(args, o.id)
+	args = append(args, o.id, "sh", "-c", wrapper, "burner-exec")
 	args = append(args, c.Args...)
-	errOut, err := d.o.Docker.Run(ctx, args, extra, c.Stdin, out)
-	var ee *exec.ExitError
-	switch {
-	case err == nil:
-		return 0, nil
-	case errors.As(err, &ee) && ee.ExitCode() >= 0 && ee.ExitCode() < 125:
-		return ee.ExitCode(), nil
-	default:
-		return -1, &dockerError{args: args, stderr: errOut, err: err}
+	errTail := &tail{max: 4096}
+	// stdout and stderr are copied by two goroutines: one lock keeps their
+	// writes to out whole and in turn.
+	w := &lockedWriter{w: out}
+	runErr := d.o.Docker.Run(ctx, args, extra, c.Stdin, w, io.MultiWriter(w, errTail))
+	after, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if ctx.Err() != nil {
+		// Stopping docker exec doesn't stop the command: kill what runs.
+		if _, err := d.run(after, "exec", "--user", "0", o.id, "sh", "-c", "kill -KILL -1 2>/dev/null; true"); err != nil {
+			return -1, errors.Join(ctx.Err(), fmt.Errorf("stopping the command: %w", err))
+		}
+		return -1, ctx.Err()
 	}
+	code, err := d.run(after, "exec", "--user", "0", o.id, "sh", "-c", `cat "$1" && rm -f "$1"`, "burner-exit", exitFile)
+	n, perr := strconv.Atoi(code)
+	if err != nil || perr != nil || n < 0 || n > 255 {
+		return -1, fmt.Errorf("%w: docker exec: %v: %s", env.ErrNoExitCode, runErr, strings.TrimSpace(errTail.String()))
+	}
+	return n, nil
 }
 
 // Destroy removes the job's container, the holder and the network, each found
 // by its exact name, checked to be this instance's, and removed by its ID.
 func (d *Docker) Destroy(ctx context.Context, handle, instanceID string) error {
-	if !handleRE.MatchString(handle) {
+	if !validHandle(handle) {
 		return fmt.Errorf("invalid handle %q", handle)
 	}
 	var errs []error
@@ -479,7 +643,7 @@ func (d *Docker) Destroy(ctx context.Context, handle, instanceID string) error {
 		} else {
 			_, err = d.run(ctx, "network", "rm", o.id)
 		}
-		if err != nil && !notFound(err) {
+		if err != nil && !notFound(err, p.kind, o.id) {
 			errs = append(errs, err)
 		}
 	}
