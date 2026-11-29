@@ -498,7 +498,7 @@ func TestRealJob5CancelEarly(t *testing.T) {
 	time.Sleep(30 * time.Second)
 	l := p.log()
 	t.Logf("instances made: %d; given up: %v; run %v\n%s", count(l, "making instance"),
-		strings.Contains(l, "given up"), s.jobs(t, id), l)
+		strings.Contains(l, ": given up,"), s.jobs(t, id), l)
 	if count(l, "making instance") != 1 {
 		t.Fatal("more than one instance for a cancelled job")
 	}
@@ -609,7 +609,7 @@ func TestRealJob8OtherLabel(t *testing.T) {
 func TestRealJob9Outage(t *testing.T) {
 	s := newSetup(t, 1)
 	px := newProxy(t)
-	p := s.start(t, "run", nil, "HTTPS_PROXY=http://"+px.addr, "https_proxy=http://"+px.addr)
+	p := s.start(t, "run", nil, "HTTPS_PROXY=http://"+px.addr, "https_proxy=http://"+px.addr, "NO_PROXY=", "no_proxy=")
 	p.wait(t, "serving", 2*time.Minute, func(l string) bool { return strings.Contains(l, "serving scale set") })
 	defer s.deleteScaleSets(t, p.log())
 	id := s.dispatch(t, "jobs.yml", s.label, map[string]string{"n": "[1]", "sleep": "150"})
@@ -633,8 +633,9 @@ func TestRealJob9Outage(t *testing.T) {
 	l := p.log()
 	t.Logf("run %s; burner said GitHub doesn't answer: %v, and answers again: %v\n%s", c,
 		strings.Contains(l, "doesn't answer"), strings.Contains(l, "answers again"), l)
-	if c != "success" || strings.Contains(l, "given up") {
-		t.Fatal("the outage")
+	if c != "success" || strings.Contains(l, ": given up,") || !strings.Contains(l, "doesn't answer") ||
+		!strings.Contains(l, "answers again") || px.refused() == 0 {
+		t.Fatalf("the outage: run %s, refused through the proxy %d", c, px.refused())
 	}
 }
 
@@ -695,12 +696,15 @@ func TestRealJobSecretAndCredential(t *testing.T) {
 	}
 	during, err := exchange(creds, keyJSON)
 	t.Logf("the runner's credential, while the job runs: %s %v", during, err)
+	if err != nil || !strings.HasPrefix(during, "200") {
+		t.Fatalf("the exchange doesn't work even while the job runs: the test proves nothing (%s %v)", during, err)
+	}
 	c := s.waitRun(t, id, 5*time.Minute)
 	s.clean(t, 3*time.Minute, p)
 	after, err := exchange(creds, keyJSON)
 	t.Logf("the same credential, after the job (run %s) and its runner are gone: %s %v", c, after, err)
-	if strings.HasPrefix(after, "200") {
-		t.Fatal("the credential still works after the job")
+	if err != nil || !(strings.HasPrefix(after, "400") || strings.HasPrefix(after, "401") || strings.HasPrefix(after, "403")) {
+		t.Fatalf("after the job: not an authentication refusal (%s %v)", after, err)
 	}
 }
 
@@ -737,8 +741,8 @@ func exchange(credsJSON, rsaJSON []byte) (string, error) {
 	now := time.Now()
 	head, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
 	claims, _ := json.Marshal(map[string]any{"sub": creds.Data.ClientID, "iss": creds.Data.ClientID,
-		"aud": creds.Data.AuthorizationURL, "jti": rnd() + rnd(), "nbf": now.Add(-time.Minute).Unix(),
-		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix()})
+		"aud": creds.Data.AuthorizationURL, "jti": rnd() + rnd(), "nbf": now.Unix(),
+		"iat": now.Unix(), "exp": now.Add(4 * time.Minute).Unix()}) // GitHub allows 5 minutes at most
 	signing := enc(head) + "." + enc(claims)
 	h := sha256.Sum256([]byte(signing))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, h[:])
@@ -764,10 +768,17 @@ func exchange(credsJSON, rsaJSON []byte) (string, error) {
 // proxy is a CONNECT proxy burner's HTTPS goes through, which can refuse:
 // GitHub unreachable for burner alone.
 type proxy struct {
-	addr    string
-	mu      sync.Mutex
-	blocked bool
-	conns   map[net.Conn]bool
+	addr     string
+	mu       sync.Mutex
+	blocked  bool
+	nrefused int
+	conns    map[net.Conn]bool
+}
+
+func (p *proxy) refused() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.nrefused
 }
 
 func newProxy(t *testing.T) *proxy {
@@ -809,6 +820,9 @@ func (p *proxy) serve(c net.Conn) {
 	}
 	p.mu.Lock()
 	blocked := p.blocked
+	if blocked {
+		p.nrefused++
+	}
 	p.mu.Unlock()
 	if blocked {
 		fmt.Fprint(c, "HTTP/1.1 503 Service Unavailable\r\n\r\n")

@@ -41,9 +41,9 @@ type Fake struct {
 	Reassign time.Duration
 	// Poll is the watcher's tick.
 	Poll time.Duration
-	// LagCounts makes the counts that come with a message those from before
-	// it, as GitHub's are: the counts with a "job ended" still have the job,
-	// and a later message brings them as they are.
+	// LagCounts makes the counts that come with a runner's "job ended" still
+	// have that job, as GitHub's were seen to on 2026-11-29; a later message
+	// brings them as they are.
 	LagCounts bool
 	Now       func() time.Time
 
@@ -62,8 +62,7 @@ type queue struct {
 	session  *session
 	capacity int           // as its watcher last told it
 	pending  []forge.Event // what no session has delivered yet
-	lagged   *forge.Stats  // LagCounts: the counts the next message carries
-	sent     forge.Stats   // the counts the last message carried
+	stale    bool          // the last message's counts were behind: a follow-up is owed
 }
 
 type session struct {
@@ -238,6 +237,7 @@ func (f *Fake) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner str
 		default:
 			s = &session{owner: owner, kill: make(chan struct{})}
 			qq.session, qq.capacity = s, c
+			qq.stale = false // a new session's counts are whole
 			f.assign()
 			// The counts of a new session come first, then what the last one
 			// didn't deliver.
@@ -305,23 +305,26 @@ func (f *Fake) serve(ctx context.Context, queueID int, s *session, capacity func
 		if len(q.pending) > 0 && q.pending[len(q.pending)-1].Kind != forge.EventStats {
 			st := f.stats(queueID)
 			if f.LagCounts {
-				if q.lagged != nil {
-					st, *q.lagged = *q.lagged, st
-				} else {
-					cur := st
-					q.lagged = &cur
+				// The jobs whose end this message tells are still counted.
+				ended := 0
+				for i := len(q.pending) - 1; i >= 0 && q.pending[i].Kind != forge.EventStats; i-- {
+					if e := q.pending[i]; e.Kind == forge.EventJobEnded && e.RunnerName != "" {
+						ended++
+					}
+				}
+				if ended > 0 {
+					st.Assigned += ended
+					st.Running += ended
+					q.stale = true
 				}
 			}
-			q.sent = st
 			q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: st})
 		}
 		// GitHub follows counts that lagged with a message of the counts as
 		// they are.
-		if f.LagCounts && len(q.pending) == 0 && q.lagged != nil {
-			if now := f.stats(queueID); now != q.sent {
-				*q.lagged, q.sent = now, now
-				q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: now})
-			}
+		if f.LagCounts && len(q.pending) == 0 && q.stale {
+			q.stale = false
+			q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: f.stats(queueID)})
 		}
 		var e forge.Event
 		has := len(q.pending) > 0

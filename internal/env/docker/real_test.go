@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +240,9 @@ func TestNetworkRule(t *testing.T) {
 	pub, err := d.hostPublic()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := os.Getenv("BURNER_TEST_HOST_ADDR"); want != "" && !slices.Contains(pub, want+"/32") {
+		t.Fatalf("the machine has the public address %s, and burner doesn't list it: %v", want, pub)
 	}
 	if len(pub) == 0 {
 		t.Logf("the host's public addresses: this machine has none on its interfaces, so that case can't be tried here")

@@ -33,6 +33,11 @@ type Command struct {
 // job's.
 var ErrNoExitCode = errors.New("the command's exit code isn't known")
 
+// ErrNothingMade is a Create that failed and left nothing: the backend
+// removed what it had made, and found it gone. The ledger can then free the
+// instance's place at once (ledger.CreateFailed).
+var ErrNothingMade = errors.New("nothing of the instance was left")
+
 // Environment is one kind of instance (section 5). Every instance is named by a
 // handle the engine chose and wrote in the ledger before the instance was made;
 // Find and Destroy go by that handle, and by nothing else: never by a pattern,
@@ -42,8 +47,8 @@ type Environment interface {
 	// Ready says in words why template can't take a job now, or nil.
 	Ready(ctx context.Context, template string) error
 	// Create makes an idle instance under handle and returns the backend's own
-	// ID for it, which the ledger records. On an error nothing of it is left,
-	// as far as Create can tell; the ledger's handle settles the rest.
+	// ID for it, which the ledger records. An error that wraps ErrNothingMade
+	// says nothing of it is left; any other leaves it to the ledger's handle.
 	Create(ctx context.Context, template, handle string) (instanceID string, err error)
 	// Find says whether anything of an instance exists under handle.
 	Find(ctx context.Context, handle string) (bool, error)

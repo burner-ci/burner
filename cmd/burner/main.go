@@ -24,6 +24,11 @@ var version = "dev"
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// A second Ctrl-C stops burner at once: the ledger has what is owed.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	dir, err := config.DefaultDir()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "burner: finding the config:", err)

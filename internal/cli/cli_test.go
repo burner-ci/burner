@@ -460,3 +460,21 @@ func TestAddAdmitsUnderTheLock(t *testing.T) {
 		t.Fatalf("served again without its opt-in: %+v", s.Repos)
 	}
 }
+
+// burner run calls the engine; it takes no arguments.
+func TestRunCommand(t *testing.T) {
+	called := 0
+	var out, errOut bytes.Buffer
+	d := Deps{ConfigDir: t.TempDir(), FS: fsys.OS{}, Stdout: &out, Stderr: &errOut,
+		Serve: func(context.Context) error { called++; return nil }}
+	if code := Run(context.Background(), []string{"run"}, d); code != 0 || called != 1 {
+		t.Fatalf("exit %d, called %d: %s", code, called, errOut.String())
+	}
+	if code := Run(context.Background(), []string{"run", "x"}, d); code != 2 || called != 1 {
+		t.Fatalf("with an argument: exit %d", code)
+	}
+	d.Serve = func(context.Context) error { return errors.New("no docker") }
+	if code := Run(context.Background(), []string{"run"}, d); code != 1 || !strings.Contains(errOut.String(), "no docker") {
+		t.Fatalf("a failing run: exit %d: %s", code, errOut.String())
+	}
+}

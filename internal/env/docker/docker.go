@@ -471,6 +471,8 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 			defer cancel()
 			if derr := d.Destroy(cctx, handle, ""); derr != nil {
 				err = errors.Join(err, fmt.Errorf("and cleaning up after it: %w", derr))
+			} else if found, ferr := d.Find(cctx, handle); ferr == nil && !found {
+				err = fmt.Errorf("%w (%w)", err, env.ErrNothingMade)
 			}
 		}
 	}()

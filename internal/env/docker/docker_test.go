@@ -412,6 +412,20 @@ func TestCreateFailureLeavesNothing(t *testing.T) {
 		if len(f.objects) != 0 {
 			t.Fatalf("%s failing: left %+v", fail, f.objects)
 		}
+		if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); !errors.Is(err, env.ErrNothingMade) {
+			t.Fatalf("%s failing and cleaned up: %v", fail, err)
+		}
+	}
+	// A cleanup that fails: not "nothing made".
+	f0 := newFake(t)
+	f0.failRun = "create"
+	f0.before = func(args []string) {
+		if args[0] == "rm" {
+			f0.failRun = "rm"
+		}
+	}
+	if _, err := New(Options{HostAddrs: noAddrs, Docker: f0}).Create(context.Background(), img, "burner-linux-abcdefghij"); errors.Is(err, env.ErrNothingMade) {
+		t.Fatalf("a cleanup that failed said nothing was left: %v", err)
 	}
 	// A context that ends mid-create: the cleanup goes on all the same.
 	f := newFake(t)
@@ -755,5 +769,32 @@ func TestHostAddressesRefused(t *testing.T) {
 	f2 := newFake(t)
 	if _, err := New(Options{HostAddrs: addrs, Docker: f2}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
 		t.Fatal("a rule without the host's addresses accepted")
+	}
+}
+
+// The host's addresses are asked at each create; a listing that fails makes
+// no instance.
+func TestHostAddressesAskedEachCreate(t *testing.T) {
+	calls := 0
+	addrs := func() ([]net.IP, error) {
+		calls++
+		if calls == 2 {
+			return nil, errors.New("no listing")
+		}
+		return nil, nil
+	}
+	f := newFake(t)
+	d := New(Options{HostAddrs: addrs, Docker: f})
+	if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Create(context.Background(), img, "burner-linux-bbbbbbbbbb"); err == nil {
+		t.Fatal("made without knowing the host's addresses")
+	}
+	if calls != 2 {
+		t.Fatalf("asked %d times for two creates", calls)
+	}
+	if _, ok := f.objects["container/burner-linux-bbbbbbbbbb"]; ok {
+		t.Fatal("left")
 	}
 }

@@ -4,6 +4,7 @@ package serve
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -91,15 +92,23 @@ func Machine(dir string) (string, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
+	// The hostname, cut short, and a random part: two machines of one name
+	// (two "ubuntu") don't share a scale set.
 	h, _ := os.Hostname()
 	h = strings.ToLower(strings.SplitN(h, ".", 2)[0])
 	h = regexp.MustCompile(`[^a-z0-9-]+`).ReplaceAllString(h, "-")
 	h = strings.Trim(h, "-")
-	if len(h) > 20 {
-		h = strings.Trim(h[:20], "-")
+	if len(h) > 15 {
+		h = strings.Trim(h[:15], "-")
 	}
-	if !machineRE.MatchString(h) {
+	if h == "" {
 		h = "machine"
+	}
+	b := make([]byte, 2)
+	rand.Read(b)
+	h = fmt.Sprintf("%s-%x", h, b)
+	if !machineRE.MatchString(h) {
+		return "", fmt.Errorf("can't make a machine name of the hostname (%q)", h)
 	}
 	if err := fsys.WriteFileAtomic(fsys.OS{}, path, []byte(h+"\n")); err != nil {
 		return "", err
@@ -156,13 +165,6 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	targets := Targets(served, machine, runtime.GOARCH, o.Out)
-	if o.Targets != nil {
-		targets = o.Targets(machine, targets)
-	}
-	if len(targets) == 0 {
-		return errors.New("no repository is served on linux here: burner add one first")
-	}
 	self, err := ledger.Self()
 	if err != nil {
 		return err
@@ -178,6 +180,23 @@ func Run(ctx context.Context, o Options) error {
 	d := o.Docker
 	if d == nil {
 		d = docker.New(docker.Options{})
+	}
+	settlers := Settlers(d, f)
+	// What a burner that ended left is settled first, whatever is needed to
+	// start new jobs: no repo served any more, GitHub or the registry out of
+	// reach, Docker without the runner image.
+	if rep, err := l.Recover(ctx, ledger.Processes{}, settlers); err != nil {
+		return fmt.Errorf("recovering the ledger: %w", err)
+	} else if rep.Adopted > 0 || len(rep.Owed) > 0 {
+		fmt.Fprintf(o.Out, "burner: recovery: %d attempts of an ended burner taken over, %d settled, %d still owed\n",
+			rep.Adopted, rep.Finished, len(rep.Owed))
+	}
+	targets := Targets(served, machine, runtime.GOARCH, o.Out)
+	if o.Targets != nil {
+		targets = o.Targets(machine, targets)
+	}
+	if len(targets) == 0 {
+		return errors.New("no repository is served on linux here: burner add one first")
 	}
 	// The newest runner, by its image's digest (section 7).
 	rel, err := runner.Latest(ctx, f.API)
@@ -196,26 +215,32 @@ func Run(ctx context.Context, o Options) error {
 		Targets:  targets,
 		PoolSize: func(string) int { return settings.Pools.Size(config.EnvLinux) },
 		Forge:    f, Env: d, Backend: "docker", Template: template,
-		Ledger: l,
-		Settlers: ledger.Settlers{
-			Instances: func(b string) (ledger.Instances, error) {
-				if b != "docker" {
-					return nil, fmt.Errorf("no backend %q here", b)
-				}
-				return d, nil
-			},
-			Runners: func(name string) (ledger.Runners, error) {
-				if name != engine.ForgeName {
-					return nil, fmt.Errorf("no forge %q here", name)
-				}
-				return f.LedgerRunners(), nil
-			},
-		},
-		Owner: machine,
-		Log:   o.Out,
+		Ledger:   l,
+		Settlers: settlers,
+		Owner:    machine,
+		Log:      o.Out,
 	}
 	if o.Engine != nil {
 		o.Engine(&c)
 	}
 	return engine.New(c).Run(ctx)
+}
+
+// Settlers settle with Docker and GitHub, and with nothing else: an attempt of
+// another backend or forge stays owed, and says why.
+func Settlers(d ledger.Instances, f *github.Forge) ledger.Settlers {
+	return ledger.Settlers{
+		Instances: func(b string) (ledger.Instances, error) {
+			if b != "docker" {
+				return nil, fmt.Errorf("no backend %q here", b)
+			}
+			return d, nil
+		},
+		Runners: func(name string) (ledger.Runners, error) {
+			if name != engine.ForgeName {
+				return nil, fmt.Errorf("no forge %q here", name)
+			}
+			return f.LedgerRunners(), nil
+		},
+	}
 }

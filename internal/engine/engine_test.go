@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +41,13 @@ type fakeEnv struct {
 	hang bool
 	// aloof: the runner says it listens, and never takes a job
 	aloof bool
+	// readyErr: Ready fails; execErr: Exec fails at once; linger: the runner
+	// doesn't exit after its job
+	readyErr, execErr error
+	linger            bool
+	// destroyNeedsCtx: Destroy refuses an ended context, as a real backend's
+	// commands do
+	destroyNeedsCtx bool
 }
 
 func newFakeEnv(t *testing.T, f *forgetest.Fake) *fakeEnv {
@@ -47,7 +57,11 @@ func newFakeEnv(t *testing.T, f *forgetest.Fake) *fakeEnv {
 func (e *fakeEnv) Profile(string) (env.Profile, error) {
 	return env.Profile{OS: "Linux", Arch: "ARM64", Pool: "linux", User: "runner", RunnerDir: "/home/runner", Shell: []string{"bash", "-lc"}}, nil
 }
-func (e *fakeEnv) Ready(context.Context, string) error { return nil }
+func (e *fakeEnv) Ready(context.Context, string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.readyErr
+}
 func (e *fakeEnv) Create(_ context.Context, _, handle string) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -63,9 +77,12 @@ func (e *fakeEnv) Find(_ context.Context, handle string) (bool, error) {
 	return e.live[handle], nil
 }
 func (e *fakeEnv) Start(context.Context, string) error { return nil }
-func (e *fakeEnv) Destroy(_ context.Context, handle, _ string) error {
+func (e *fakeEnv) Destroy(ctx context.Context, handle, _ string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.destroyNeedsCtx && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if e.live[handle] {
 		delete(e.live, handle)
 		close(e.kill[handle])
@@ -80,8 +97,11 @@ func (e *fakeEnv) Exec(ctx context.Context, handle string, c env.Command, out io
 	e.execs = append(e.execs, c)
 	e.stdin = append(e.stdin, secret)
 	kill := e.kill[handle]
-	hang, aloof := e.hang, e.aloof
+	hang, aloof, execErr, linger := e.hang, e.aloof, e.execErr, e.linger
 	e.mu.Unlock()
+	if execErr != nil {
+		return -1, execErr
+	}
 	name := strings.TrimPrefix(secret, "jit-")
 	if !hang {
 		if !aloof {
@@ -100,7 +120,7 @@ func (e *fakeEnv) Exec(ctx context.Context, handle string, c env.Command, out io
 				told = true
 				fmt.Fprintln(out, lineRunning+" job")
 			}
-			if j.State == forgetest.Done {
+			if j.State == forgetest.Done && !linger {
 				return 0, nil // a one-job runner exits after its job
 			}
 		}
@@ -192,7 +212,7 @@ func newRig(t *testing.T, poolSize int, targets ...Target) *rig {
 			Runners:   func(string) (ledger.Runners, error) { return forgeRunners{f}, nil },
 		},
 		Owner: "test", Log: r.log, Tick: 10 * time.Millisecond, Excess: 100 * time.Millisecond,
-		NoJob: 2 * time.Second, Pause: 50 * time.Millisecond,
+		NoJob: 2 * time.Second, Pause: 50 * time.Millisecond, Retry: 50 * time.Millisecond,
 	}
 	return r
 }
@@ -379,6 +399,9 @@ func TestTwoScaleSetsOnePlace(t *testing.T) {
 	if _, made, most := r.env.counts(); made != 1 || most != 1 {
 		t.Fatalf("while one waited: made %d, most at once %d\n%s", made, most, r.log.String())
 	}
+	if !strings.Contains(r.log.String(), "an assignment ended without a runner") {
+		t.Fatalf("no withdrawal seen\n%s", r.log.String())
+	}
 	for _, j := range r.f.Jobs() {
 		if j.State == forgetest.Running {
 			r.f.Finish(j.ID, "succeeded")
@@ -420,6 +443,7 @@ func TestCancelledWhileRunning(t *testing.T) {
 // lets it go), within StopWait.
 func TestStopEndsTheJob(t *testing.T) {
 	r := newRig(t, 1)
+	r.env.destroyNeedsCtx = true
 	r.start()
 	r.f.AddJob(repo, "burner-linux")
 	r.until("runs", func() bool { return r.job(0).State == forgetest.Running })
@@ -470,6 +494,13 @@ func TestReconcileAfterReconnect(t *testing.T) {
 		t.Fatal(n)
 	}
 	en.handle(context.Background(), tg, forge.Event{Kind: forge.EventStats, Fresh: true})
+	if !tg.reconcile {
+		t.Fatal("a new session owes no reconcile")
+	}
+	if !en.reconcile(context.Background(), tg) {
+		t.Fatal("not reconciled")
+	}
+	en.wg.Wait()
 	if n, _ := r.l.Supply(ForgeName, repo.String(), tg.Queue); n != 0 {
 		t.Fatalf("still supplying %d after GitHub said the runner is gone", n)
 	}
@@ -557,5 +588,264 @@ func TestNoInstanceForAJobThatIsOver(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if _, made, _ := r.env.counts(); made != 3 {
 		t.Fatalf("%d instances made for three jobs\n%s", made, r.log.String())
+	}
+}
+
+// A check that fails before a job, or a template that isn't ready, takes no
+// place: the pool stays free for other targets.
+func TestNoPlaceBeforeTheChecks(t *testing.T) {
+	r := newRig(t, 1)
+	r.env.readyErr = errors.New("disk full")
+	r.cfg.Pause = time.Hour
+	r.start()
+	r.f.AddJob(repo, "burner-linux")
+	r.until("told", func() bool { return strings.Contains(r.log.String(), "the template isn't ready") })
+	if n, _ := r.l.PoolUsage("containers"); n != 0 {
+		t.Fatalf("%d places held for an attempt that never made an instance", n)
+	}
+	if all, _ := r.l.Attempts(); len(all) != 0 {
+		t.Fatalf("attempts: %+v", all)
+	}
+}
+
+// GitHub down at start: the target is made and watched once it answers.
+func TestPreparedOnceGitHubAnswers(t *testing.T) {
+	r := newRig(t, 1)
+	r.f.SetDown(true)
+	r.start()
+	time.Sleep(100 * time.Millisecond)
+	r.f.SetDown(false)
+	r.f.AddJob(repo, "burner-linux")
+	r.until("the job runs", func() bool { return r.job(0).State == forgetest.Running })
+}
+
+// A repo refused at start is checked again, and served once admitted.
+func TestRefusedThenAdmitted(t *testing.T) {
+	r := newRig(t, 1)
+	r.cfg.RecheckRefused = 100 * time.Millisecond
+	r.f.AddRepo(forge.RepoInfo{ID: 42, Repo: repo, Visibility: forge.Public, Admin: true, ActionsEnabled: true})
+	r.start()
+	r.until("refused", func() bool { return strings.Contains(r.log.String(), "refused") })
+	r.f.AddRepo(forge.RepoInfo{ID: 42, Repo: repo, Visibility: forge.Private, Admin: true, ActionsEnabled: true})
+	r.f.AddJob(repo, "burner-linux")
+	r.until("the job runs", func() bool { return r.job(0).State == forgetest.Running })
+}
+
+// The repo is checked before each job: one whose name now belongs to another
+// repository gets no instance, though its scale set was made.
+func TestCheckedBeforeEachJob(t *testing.T) {
+	r := newRig(t, 1)
+	r.start()
+	r.until("serving", func() bool { return strings.Contains(r.log.String(), "serving scale set") })
+	r.f.AddRepo(forge.RepoInfo{ID: 99, Repo: repo, Visibility: forge.Private, Admin: true, ActionsEnabled: true})
+	r.f.AddJob(repo, "burner-linux")
+	r.until("refused", func() bool { return strings.Contains(r.log.String(), "refused") })
+	time.Sleep(200 * time.Millisecond)
+	if _, made, _ := r.env.counts(); made != 0 {
+		t.Fatal("an instance for a repo whose name now belongs to another")
+	}
+}
+
+// An Exec that fails before any job pauses the target: no instance after
+// instance.
+func TestFailingRunnerPauses(t *testing.T) {
+	r := newRig(t, 1)
+	r.cfg.Pause = time.Hour
+	r.env.execErr = env.ErrNoExitCode
+	r.start()
+	r.f.AddJob(repo, "burner-linux")
+	r.until("one made", func() bool { _, made, _ := r.env.counts(); return made >= 1 })
+	time.Sleep(500 * time.Millisecond)
+	if _, made, _ := r.env.counts(); made != 1 {
+		t.Fatalf("%d instances for one job, with the target to pause", made)
+	}
+}
+
+// A give-up that fails is tried again later, not at once.
+func TestFailedGiveUpBacksOff(t *testing.T) {
+	r := newRig(t, 1)
+	r.cfg.NoJob = 100 * time.Millisecond
+	r.cfg.Retry = time.Hour
+	var removes atomic.Int64
+	r.cfg.Settlers.Runners = func(string) (ledger.Runners, error) {
+		return failingRunners{forgeRunners{r.f}, &removes}, nil
+	}
+	r.env.aloof = true
+	r.start()
+	r.f.AddJob(repo, "burner-linux")
+	r.until("a give-up tried", func() bool { return removes.Load() >= 1 })
+	time.Sleep(500 * time.Millisecond)
+	if n := removes.Load(); n > 2 {
+		t.Fatalf("%d removals tried in half a second", n)
+	}
+}
+
+type failingRunners struct {
+	forgeRunners
+	n *atomic.Int64
+}
+
+func (f failingRunners) RemoveRunner(context.Context, string, int64) error {
+	f.n.Add(1)
+	return errors.New("GitHub answered 500")
+}
+
+// A runner still running after GitHub said its job ended is ended, and its
+// place freed.
+func TestLingeringRunnerEnded(t *testing.T) {
+	r := newRig(t, 1)
+	r.cfg.Linger = 200 * time.Millisecond
+	r.env.linger = true
+	r.start()
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("runs", func() bool { return r.job(0).State == forgetest.Running })
+	r.f.Finish(j.ID, "succeeded")
+	r.until("ended and gone", func() bool { live, _, _ := r.env.counts(); return live == 0 && r.ledgerEmpty() })
+}
+
+// Nothing is given up on counts GitHub isn't giving: while its session is
+// down, a waiting runner whose job went is kept, until GitHub answers again.
+func TestNothingGivenUpWhileDown(t *testing.T) {
+	r := newRig(t, 1)
+	r.f.HoldFor = time.Millisecond
+	r.cfg.NoJob = time.Hour
+	r.env.aloof = true
+	r.start()
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("waits", func() bool { return strings.Contains(r.log.String(), "waits for a job") })
+	r.f.SetDown(true)
+	r.until("told down", func() bool { return strings.Contains(r.log.String(), "doesn't answer") })
+	r.f.Cancel(j.ID)
+	time.Sleep(400 * time.Millisecond)
+	if strings.Contains(r.log.String(), ": given up,") {
+		t.Fatalf("given up on counts from before the outage\n%s", r.log.String())
+	}
+	r.f.SetDown(false)
+	r.until("given up once GitHub answers", func() bool { return strings.Contains(r.log.String(), ": given up,") })
+}
+
+// Reconcile: a running attempt whose runner GitHub has but no longer counts
+// busy is ended; a waiting one GitHub counts busy is running.
+func TestReconcileBusyAndNot(t *testing.T) {
+	r := newRig(t, 2)
+	en := New(r.cfg)
+	tg := en.targets[0]
+	q, _ := r.f.Queue(context.Background(), repo, tg.Queue, tg.Labels)
+	tg.q = q
+	mk := func(name string, running bool) ledger.Attempt {
+		a, err := r.l.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: tg.Queue, Label: "burner-linux",
+			Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		one, _ := r.f.NewRunner(context.Background(), repo, q.ID, name)
+		r.l.Created(a.ID, strings.Repeat("a", 64))
+		r.l.RunnerRequested(a.ID, name)
+		r.l.RunnerRegistered(a.ID, one.ID)
+		r.l.Listening(a.ID)
+		if running {
+			r.l.Running(a.ID)
+		}
+		return a
+	}
+	idle := mk(tg.Queue+"-aaaaaaaaaa", true) // the ledger says running; GitHub: registered, not busy
+	j := r.f.AddJob(repo, "burner-linux")
+	_ = j
+	busy := mk(tg.Queue+"-bbbbbbbbbb", false) // the ledger says waiting; GitHub: has a job
+	ev := make(chan forge.Event, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.f.Watch(ctx, repo, q, "x", func() int { return 2 }, ev)
+	r.f.Online(repo, tg.Queue+"-bbbbbbbbbb")
+	r.until("busy", func() bool { return r.job(0).State == forgetest.Running })
+	if !en.reconcile(context.Background(), tg) {
+		t.Fatal("not reconciled")
+	}
+	a1, _ := r.l.Get(idle.ID)
+	a2, _ := r.l.Get(busy.ID)
+	if !a1.JobEnded || a2.Phase != ledger.PhaseRunning {
+		t.Fatalf("idle %+v\nbusy %+v", a1, a2)
+	}
+}
+
+// A failed reconcile is tried again.
+func TestReconcileRetried(t *testing.T) {
+	r := newRig(t, 1)
+	en := New(r.cfg)
+	tg := en.targets[0]
+	a, _ := r.l.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: tg.Queue, Label: "burner-linux",
+		Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 1)
+	r.l.Created(a.ID, strings.Repeat("a", 64))
+	r.l.RunnerRequested(a.ID, tg.Queue+"-abcdefghij")
+	r.l.RunnerRegistered(a.ID, 99)
+	r.l.Listening(a.ID)
+	r.l.Running(a.ID)
+	r.f.SetDown(true)
+	tg.reconcile = true
+	en.reconcileOwed(context.Background())
+	en.wg.Wait()
+	if !tg.reconcile {
+		t.Fatal("a failed reconcile isn't owed any more")
+	}
+	r.f.SetDown(false)
+	en.reconcileOwed(context.Background())
+	en.wg.Wait()
+	if got, _ := r.l.Get(a.ID); !got.JobEnded || tg.reconcile {
+		t.Fatalf("%+v owed %v", got, tg.reconcile)
+	}
+}
+
+// The capacity told: the target's own supply plus the pool's free places.
+func TestCapacity(t *testing.T) {
+	r := newRig(t, 3)
+	en := New(r.cfg)
+	tg := en.targets[0]
+	if c := en.capacity(tg); c != 3 {
+		t.Fatalf("an empty pool of three: %d", c)
+	}
+	a, _ := r.l.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: tg.Queue, Label: "burner-linux",
+		Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 3)
+	other, _ := r.l.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: "another", Label: "burner-linux",
+		Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 3)
+	_, _ = a, other
+	if c := en.capacity(tg); c != 2 {
+		t.Fatalf("own 1, another's 1, of 3: %d, want 1 + 1 free", c)
+	}
+}
+
+// At start: a dead burner's attempts are settled, and leftover runners of our
+// name that the ledger doesn't know are removed.
+func TestStartSettlesAndCleans(t *testing.T) {
+	r := newRig(t, 1)
+	dead, err := ledger.Open(r.dir, ledger.Options{Self: ledger.ProcessOwner(999999, "gone")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := dead.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: target1.Queue, Label: "burner-linux",
+		Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 1)
+	r.env.Create(context.Background(), "", a.Handle)
+	dead.Created(a.ID, strings.Repeat("a", 64))
+	q, _ := r.f.Queue(context.Background(), repo, target1.Queue, target1.Labels)
+	r.f.NewRunner(context.Background(), repo, q.ID, target1.Queue+"-leftover00")
+	r.f.NewRunner(context.Background(), repo, q.ID, "someone-elses")
+	r.start()
+	r.until("settled", func() bool { live, _, _ := r.env.counts(); return live == 0 && r.ledgerEmpty() })
+	r.until("leftover removed", func() bool {
+		all, _ := r.f.Runners(context.Background(), repo)
+		return len(all) == 1 && all[0].Name == "someone-elses"
+	})
+}
+
+// The runner's command, run: the shell reads the secret from stdin and gives
+// it to run.sh in its environment, on no command line.
+func TestRunnerCommandRuns(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "run.sh"), []byte("#!/bin/sh\necho \"got=$ACTIONS_RUNNER_INPUT_JITCONFIG args=$*\"\n"), 0o755)
+	c := RunnerCommand(env.Profile{Shell: []string{"bash", "-c"}, RunnerDir: dir}, "s3cr3t")
+	cmd := exec.Command(c.Args[0], c.Args[1:]...)
+	cmd.Dir, cmd.Stdin = c.Dir, c.Stdin
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "got=s3cr3t args=" {
+		t.Fatalf("%v %q", err, out)
 	}
 }
