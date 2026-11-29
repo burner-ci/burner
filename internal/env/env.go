@@ -1,0 +1,57 @@
+// Package env is what burner needs of a place a job runs in: a container or a
+// VM, made fresh for one job and destroyed after it. It knows nothing of a
+// forge.
+package env
+
+import (
+	"context"
+	"errors"
+	"io"
+)
+
+// Profile is what the engine needs to know to run a runner in an instance.
+type Profile struct {
+	OS, Arch  string   // as GitHub's runner labels name them: Linux or macOS, ARM64 or X64
+	Pool      string   // the pool the instance draws from (section 6)
+	User      string   // the account the runner runs as
+	RunnerDir string   // where the runner is
+	Shell     []string // a login shell that runs one command: ["bash", "-lc"]
+}
+
+// Command is one command run in an instance. Env reaches the command without
+// passing through any command line on the host.
+type Command struct {
+	Args  []string
+	Env   map[string]string
+	User  string // empty: the profile's user
+	Dir   string
+	Stdin io.Reader
+}
+
+// ErrNoExitCode is a command whose own exit code isn't known: the backend
+// couldn't run it, or lost it. What went wrong is the instance's, not the
+// job's.
+var ErrNoExitCode = errors.New("the command's exit code isn't known")
+
+// Environment is one kind of instance (section 5). Every instance is named by a
+// handle the engine chose and wrote in the ledger before the instance was made;
+// Find and Destroy go by that handle, and by nothing else: never by a pattern,
+// never by listing what exists.
+type Environment interface {
+	Profile(template string) (Profile, error)
+	// Ready says in words why template can't take a job now, or nil.
+	Ready(ctx context.Context, template string) error
+	// Create makes an idle instance under handle and returns the backend's own
+	// ID for it, which the ledger records. On an error nothing of it is left,
+	// as far as Create can tell; the ledger's handle settles the rest.
+	Create(ctx context.Context, template, handle string) (instanceID string, err error)
+	// Find says whether anything of an instance exists under handle.
+	Find(ctx context.Context, handle string) (bool, error)
+	Start(ctx context.Context, handle string) error
+	// Exec runs a command in the instance, streaming its output to out, and
+	// returns its exit code. Cancelling ctx ends the command.
+	Exec(ctx context.Context, handle string, cmd Command, out io.Writer) (exitCode int, err error)
+	// Destroy removes everything of the instance, volumes included. Gone
+	// already is success. instanceID, when known, must match what is found.
+	Destroy(ctx context.Context, handle, instanceID string) error
+}
