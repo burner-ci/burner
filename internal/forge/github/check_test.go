@@ -247,15 +247,12 @@ func TestGHEnv(t *testing.T) {
 	}
 }
 
-// Another scheme on the same host and port is another host for the token.
+// Another scheme on the same host and port is another host for the token: the
+// redirect is refused before any request is made over it. (A plain request to
+// the TLS port couldn't be seen anyway: the error is what proves it.)
 func TestTokenNotSentOverAnotherScheme(t *testing.T) {
-	var plainSeen []string
 	var tlsURL string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil {
-			plainSeen = append(plainSeen, r.Header.Get("Authorization"))
-			return
-		}
 		http.Redirect(w, r, "http://"+strings.TrimPrefix(tlsURL, "https://")+r.URL.Path, http.StatusFound)
 	}))
 	defer srv.Close()
@@ -264,7 +261,19 @@ func TestTokenNotSentOverAnotherScheme(t *testing.T) {
 	if _, err := c.Check(context.Background(), demo); !errors.Is(err, ErrOtherHost) {
 		t.Fatalf("https to http: %v", err)
 	}
-	if len(plainSeen) != 0 {
-		t.Fatal("the token went over plain HTTP")
+}
+
+// A 404 on a setting is not "no such repository": remove would otherwise take
+// the entry listed under the name.
+func TestSettings404IsNotNoRepo(t *testing.T) {
+	for _, answers := range []map[string]answer{
+		{base: ok(repoJSON("octo/demo", "private", true))},                                                // Actions settings 404
+		{base: ok(repoJSON("octo/demo", "public", true)), base + "/actions/permissions": ok(actionsJSON)}, // approval 404
+	} {
+		c, _ := setup(t, answers)
+		_, err := c.Check(context.Background(), demo)
+		if err == nil || errors.Is(err, forge.ErrNoRepo) {
+			t.Fatalf("a setting's 404 read as a missing repo: %v", err)
+		}
 	}
 }

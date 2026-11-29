@@ -73,7 +73,12 @@ func (e *apiError) Error() string {
 
 const maxBody = 1 << 20
 
-// get fetches path into v. A 404 is forge.ErrNoRepo. Whatever comes back is
+// errNotFound is a 404. Only the repository's own lookup turns it into
+// forge.ErrNoRepo: a 404 on one of its settings says nothing of the repo's
+// existence.
+var errNotFound = errors.New("GitHub answered 404")
+
+// get fetches path into v. A 404 is errNotFound. Whatever comes back is
 // checked to be JSON of the expected shape by the caller: an error page can
 // look like an answer.
 func (c *Client) get(ctx context.Context, path string, v any) error {
@@ -101,7 +106,7 @@ func (c *Client) get(ctx context.Context, path string, v any) error {
 	switch {
 	case resp.StatusCode == http.StatusOK:
 	case resp.StatusCode == http.StatusNotFound:
-		return forge.ErrNoRepo
+		return errNotFound
 	case resp.StatusCode == http.StatusUnauthorized:
 		return ErrToken
 	case (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
@@ -156,7 +161,9 @@ func (c *Client) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error
 			Admin *bool `json:"admin"`
 		} `json:"permissions"`
 	}
-	if err := c.get(ctx, base, &repo); err != nil {
+	if err := c.get(ctx, base, &repo); errors.Is(err, errNotFound) {
+		return forge.RepoInfo{}, fmt.Errorf("%s: %w", r, forge.ErrNoRepo)
+	} else if err != nil {
 		return forge.RepoInfo{}, fmt.Errorf("%s: %w", r, err)
 	}
 	if repo.ID == nil || repo.FullName == nil || repo.Private == nil || repo.Permissions == nil || repo.Permissions.Admin == nil {

@@ -131,6 +131,9 @@ func parse(args []string, allowed ...string) (parsed, error) {
 			if err != nil || id <= 0 {
 				return p, &usageError{fmt.Sprintf("--id %q is not a repository ID", val)}
 			}
+			if p.id != 0 {
+				return p, &usageError{"one --id at a time"}
+			}
 			p.id = id
 		case "env":
 			if !hasVal {
@@ -363,6 +366,13 @@ func remove(ctx context.Context, args []string, d Deps) error {
 						"'burner remove --id %d'", repo, info.ID, s.Repos[j].Name, s.Repos[j].ID, s.Repos[j].ID)
 				}
 				return fmt.Errorf("%s isn't served here (burner list shows what is)", repo)
+			}
+			if j := s.FindName("github", repo); j >= 0 && j != i {
+				// The name is listed for one entry and GitHub gives it to another's
+				// repository: which the user means is not for burner to guess.
+				return fmt.Errorf("%s is listed here as repository %d, but GitHub now gives that name to repository %d, "+
+					"listed here as %s. Nothing was removed: remove the one you mean with 'burner remove --id N'",
+					repo, s.Repos[j].ID, info.ID, s.Repos[i].Name)
 			}
 			if !strings.EqualFold(s.Repos[i].Name, info.Repo.String()) {
 				how = fmt.Sprintf(", listed as %s", s.Repos[i].Name)

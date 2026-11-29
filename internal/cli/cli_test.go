@@ -257,6 +257,25 @@ func TestRenamedIntoADeletedOnesName(t *testing.T) {
 	}
 }
 
+// One entry is listed under the name, and GitHub gives the name to another
+// entry's repository: remove refuses rather than guess which is meant.
+func TestRemoveWhenNameAndIDDisagree(t *testing.T) {
+	e := newEnv(t)
+	e.gh.put(1, "o/x", private)
+	e.gh.put(2, "o/y", private)
+	e.must(0, "add", "o/x")
+	e.must(0, "add", "o/y")
+	e.gh.rename(1, "o/z")
+	e.gh.rename(2, "o/x") // repo 2 now has the name listed for repo 1
+	_, errOut := e.must(1, "remove", "o/x")
+	if !strings.Contains(errOut, "Nothing was removed") || !strings.Contains(errOut, "--id") {
+		t.Fatal(errOut)
+	}
+	if s := e.served(); len(s.Repos) != 2 {
+		t.Fatalf("%+v", s.Repos)
+	}
+}
+
 // remove when GitHub has no repo of that name: the entry listed under it.
 // When GitHub can't be asked, or the asking is cancelled: nothing.
 func TestRemoveWithoutGitHub(t *testing.T) {
@@ -333,6 +352,7 @@ func TestAddRefusals(t *testing.T) {
 		{[]string{"remove", "--id", "0"}, 2, "not a repository ID"},
 		{[]string{"remove", "--id"}, 2, "needs a repository ID"},
 		{[]string{"remove", "--id", "5", "octo/demo"}, 2, "not both"},
+		{[]string{"remove", "--id", "5", "--id", "6"}, 2, "one --id"},
 		{[]string{"add", "--id", "5"}, 2, "unknown flag"},
 	} {
 		code, _, errOut := e.run(c.args...)

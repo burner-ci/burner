@@ -249,10 +249,24 @@ func TestServedDanglingSymlink(t *testing.T) {
 		s.Repos = append(s.Repos, Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux"}})
 		return nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "can't be reached") {
+	var ue *UnreadableError
+	if !errors.As(err, &ue) || !strings.Contains(err.Error(), "can't be reached") {
 		t.Fatalf("%v", err)
 	}
 	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
 		t.Fatal("the link was replaced")
+	}
+	// Read, it is not "nothing served" either.
+	if _, err := LoadServed(fsys.OS{}, dir); !errors.As(err, &ue) {
+		t.Fatalf("a dangling link read as an empty list: %v", err)
+	}
+	// The remedy the message gives works.
+	os.MkdirAll(filepath.Dir(target), 0o700)
+	os.WriteFile(target, []byte(fmt.Sprintf("format = %d\n", Format)), 0o600)
+	if err := UpdateServed(fsys.OS{}, dir, func(s *Served) error {
+		s.Repos = append(s.Repos, Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux"}})
+		return nil
+	}); err != nil {
+		t.Fatalf("after the remedy: %v", err)
 	}
 }

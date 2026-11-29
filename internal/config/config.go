@@ -189,6 +189,13 @@ func LoadServed(fsy fsys.FS, dir string) (*Served, error) {
 	path := filepath.Join(dir, ReposFile)
 	data, err := fsy.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		// A link whose target is missing is not "nothing served": the list may
+		// be on a disk that isn't there.
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			dest, _ := os.Readlink(path)
+			return nil, &UnreadableError{Path: path, Err: err,
+				Reason: fmt.Sprintf("it is a link to %s, which can't be reached", dest)}
+		}
 		return &Served{Format: Format}, nil
 	}
 	if err != nil {
@@ -399,8 +406,8 @@ func UpdateServed(fsy fsys.FS, dir string, fn func(s *Served) error) error {
 		if err != nil {
 			// Writing here would replace the link with a file.
 			dest, _ := os.Readlink(path)
-			return fmt.Errorf("%s is a link to %s, which can't be reached (%v): create it, even empty, or remove the "+
-				"link. Nothing was written", path, dest, err)
+			return fmt.Errorf("%s is a link to %s, which can't be reached (%v): create it with the one line "+
+				"'format = %d', or remove the link. Nothing was written", path, dest, err, Format)
 		}
 		path = target
 	}
