@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"burner/internal/fsys"
-	"burner/internal/fsys/fsystest"
-	"burner/internal/proc"
+	"github.com/burner-ci/burner/internal/fsys"
+	"github.com/burner-ci/burner/internal/fsys/fsystest"
+	"github.com/burner-ci/burner/internal/proc"
 )
 
 var ctx = context.Background()

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync"
 
-	"burner/internal/fsys"
+	"github.com/burner-ci/burner/internal/fsys"
 )
 
 // ErrInjected is the error of the operation chosen to fail.

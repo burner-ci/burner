@@ -1,4 +1,4 @@
-module burner
+module github.com/burner-ci/burner
 
 go 1.26.5
 

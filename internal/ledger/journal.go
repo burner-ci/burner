@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"time"
 
-	"burner/internal/fsys"
+	"github.com/burner-ci/burner/internal/fsys"
 )
 
 // JournalFormat is the version of the journal this code writes.

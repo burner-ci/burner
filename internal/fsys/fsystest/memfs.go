@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"burner/internal/fsys"
+	"github.com/burner-ci/burner/internal/fsys"
 )
 
 // Mem is an in-memory file system that can lose power. It keeps, for each

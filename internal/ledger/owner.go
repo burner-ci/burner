@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"burner/internal/proc"
+	"github.com/burner-ci/burner/internal/proc"
 )
 
 // Owner is who answers for an attempt: a process, named by its ID and start

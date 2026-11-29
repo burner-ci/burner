@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"burner/internal/fsys"
+	"github.com/burner-ci/burner/internal/fsys"
 )
 
 var (
