@@ -865,22 +865,29 @@ func TestPowerLossAtEveryWrite(t *testing.T) {
 		name          string
 		preload, jmax int
 	}{{"new-journal", 0, 50}, {"existing-journal", 2, 50}, {"rotating-journal", 4, 2}}
+	afters := []bool{false, true}
+	// With -short (for local runs; CI runs the full set): one journal case,
+	// faults before the operation only, and every 7th fault in B's recovery.
+	bStep, minCases := 1, 5000
+	if testing.Short() {
+		journals, afters, bStep, minCases = journals[2:], afters[:1], 7, 200
+	}
 	cases := 0
 	for _, j := range journals {
-		for _, after := range []bool{false, true} {
+		for _, after := range afters {
 			for n := 1; ; n++ {
 				if !powerLossCase(t, j.preload, j.jmax, n, after, lossNow, 0) {
 					break
 				}
 				powerLossCase(t, j.preload, j.jmax, n, after, lossAfterB, 0)
 				cases += 2
-				for m := 1; powerLossCase(t, j.preload, j.jmax, n, after, bCrashes, m); m++ {
+				for m := 1; powerLossCase(t, j.preload, j.jmax, n, after, bCrashes, m); m += bStep {
 					cases++
 				}
 			}
 		}
 	}
-	if cases < 500 {
+	if cases < minCases {
 		t.Fatalf("only %d cases: the loops tested little", cases)
 	}
 	t.Logf("%d power-loss cases", cases)
