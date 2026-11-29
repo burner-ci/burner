@@ -1205,9 +1205,104 @@ func TestSettleAndRecoverAtOnce(t *testing.T) {
 			t.Fatalf("round %d: settle %v %v, recover %v", round, sDone, sErr, rErr)
 		}
 		w.clean(l)
-		if len(w.b.destroys) != 1 {
-			t.Fatalf("round %d: destroyed %d times", round, len(w.b.destroys))
+		if w.b.calls != 1 || w.f.removes != 1 {
+			t.Fatalf("round %d: Destroy called %d times, RemoveRunner %d: the work was done twice", round, w.b.calls, w.f.removes)
 		}
+		if n := l.workHeld(); n != 0 {
+			t.Fatalf("round %d: %d attempt locks kept", round, n)
+		}
+	}
+}
+
+// GiveUp and Recover at once on a runner that got no job: one does the work.
+func TestGiveUpAndRecoverAtOnce(t *testing.T) {
+	for round := range 50 {
+		w := newWorld(t)
+		l := w.open(ownerA, nil)
+		if _, err := w.lifecycle(ctx, l, 7); err != nil { // listening
+			t.Fatal(err)
+		}
+		a := mustOne(t, l)
+		w.f.onFind = nil
+		var wg sync.WaitGroup
+		var gErr, rErr error
+		var gDone bool
+		wg.Add(2)
+		go func() { defer wg.Done(); _, gDone, gErr = l.GiveUp(ctx, a.ID, "no job came", w.settlers()) }()
+		go func() {
+			defer wg.Done()
+			for range 20 { // keep recovering while GiveUp runs
+				if _, err := l.Recover(ctx, w.live, w.settlers()); err != nil {
+					rErr = err
+				}
+			}
+		}()
+		wg.Wait()
+		if !gDone || gErr != nil || rErr != nil {
+			t.Fatalf("round %d: give up %v %v, recover %v", round, gDone, gErr, rErr)
+		}
+		w.clean(l)
+		if w.b.calls != 1 || w.f.removes != 1 {
+			t.Fatalf("round %d: Destroy %d, RemoveRunner %d", round, w.b.calls, w.f.removes)
+		}
+	}
+}
+
+// A Recover that runs while a Settle or GiveUp of the same process is in its
+// backend call skips that attempt: deterministic, from inside the call.
+func TestRecoverSkipsWorkInProgress(t *testing.T) {
+	for _, giveUp := range []bool{false, true} {
+		w := newWorld(t)
+		l := w.open(ownerA, nil)
+		stop := 9
+		if giveUp {
+			stop = 7
+		}
+		if _, err := w.lifecycle(ctx, l, stop); err != nil {
+			t.Fatal(err)
+		}
+		a := mustOne(t, l)
+		var rErr error
+		w.b.onDestroy = func() { _, rErr = l.Recover(ctx, w.live, w.settlers()) }
+		var done bool
+		var err error
+		if giveUp {
+			_, done, err = l.GiveUp(ctx, a.ID, "no job came", w.settlers())
+		} else {
+			l.mine(a.ID, func(x *Attempt) error { x.Settling = true; return nil })
+			done, err = l.Settle(ctx, a.ID, "", w.settlers())
+		}
+		if !done || err != nil || rErr != nil {
+			t.Fatalf("giveUp=%v: %v %v, recover %v", giveUp, done, err, rErr)
+		}
+		if w.b.calls != 1 || w.f.removes != 1 {
+			t.Fatalf("giveUp=%v: Recover did the work again: Destroy %d, RemoveRunner %d", giveUp, w.b.calls, w.f.removes)
+		}
+		w.clean(l)
+	}
+}
+
+// A Settle waiting for an attempt's lock gives up when its context ends.
+func TestSettleWaitHonoursContext(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	w.lifecycle(ctx, l, 9)
+	a := mustOne(t, l)
+	release, err := l.work(ctx, a.ID) // held, as by a cleanup stuck in a backend call
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := l.Settle(short, a.ID, "", w.settlers()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("settle behind a held lock: %v", err)
+	}
+	release()
+	if done, err := l.Settle(ctx, a.ID, "", w.settlers()); !done || err != nil {
+		t.Fatal(done, err)
+	}
+	if n := l.workHeld(); n != 0 {
+		t.Fatalf("%d attempt locks kept", n)
 	}
 }
 
@@ -1232,6 +1327,47 @@ func TestLookupStraddlingTheTimeout(t *testing.T) {
 	if len(w.b.destroys) != 1 {
 		t.Fatal("the late instance wasn't destroyed")
 	}
+}
+
+// The runner half of the rule: a FindRunner asked before the register timeout
+// and answered after it is not final.
+func TestRunnerLookupStraddlingTheTimeout(t *testing.T) {
+	w := newWorld(t)
+	la := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, la, 4); err != nil { // runner requested
+		t.Fatal(err)
+	}
+	a := mustOne(t, la)
+	w.live.kill(ownerA)
+	lb := w.open(ownerB, nil)
+	w.clock.advance(DefaultRegisterTimeout - time.Second)
+	w.f.onFind = func() { w.clock.advance(time.Minute) }
+	lb.Recover(ctx, w.live, w.settlers())
+	if got := mustOne(t, lb); got.Runner != RunnerPending {
+		t.Fatalf("a lookup asked before the deadline was taken as final: %+v", got)
+	}
+	w.f.onFind = nil
+	w.f.NewRunner(a.Repo, a.RunnerName) // it landed meanwhile
+	w.clock.advance(DefaultCreateTimeout)
+	w.recoverAll(ctx, lb)
+	w.clean(lb)
+}
+
+// RunnerRefused hands the attempt to Recover: no Settle call needed.
+func TestRunnerRefusedIsRecovered(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, l, 4); err != nil {
+		t.Fatal(err)
+	}
+	a := mustOne(t, l)
+	if _, err := l.RunnerRefused(a.ID, "refused"); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := l.Recover(ctx, w.live, w.settlers()); err != nil || rep.Finished != 1 {
+		t.Fatalf("%+v %v", rep, err)
+	}
+	w.clean(l)
 }
 
 // Init where the ledger is gone and the journal can't be read: it stops.

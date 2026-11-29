@@ -9,6 +9,7 @@
 package ledger
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/hex"
@@ -71,24 +72,80 @@ type Ledger struct {
 	createTimeout, registerTimeout time.Duration
 
 	mu      sync.Mutex
-	orphans map[string]bool        // attempts whose Begin failed in this process
-	working map[string]*sync.Mutex // one per attempt this process settles
+	orphans map[string]bool       // attempts whose Begin failed in this process
+	working map[string]*workEntry // attempts this process is settling
 }
 
-// workLock returns the in-process lock of one attempt's cleanup: Settle and
-// GiveUp wait for it, Recover skips an attempt whose lock is taken.
-func (l *Ledger) workLock(id string) *sync.Mutex {
+// workEntry is the in-process lock of one attempt's cleanup: a slot that one
+// caller holds, and a count of callers holding or waiting for it, so the entry
+// goes when the last lets go.
+type workEntry struct {
+	slot chan struct{}
+	refs int
+}
+
+func (l *Ledger) entry(id string) *workEntry {
+	if l.working == nil {
+		l.working = map[string]*workEntry{}
+	}
+	e := l.working[id]
+	if e == nil {
+		e = &workEntry{slot: make(chan struct{}, 1)}
+		l.working[id] = e
+	}
+	return e
+}
+
+// work waits for an attempt's lock, until ctx ends. Settle and GiveUp take it;
+// release gives it back.
+func (l *Ledger) work(ctx context.Context, id string) (release func(), err error) {
+	l.mu.Lock()
+	e := l.entry(id)
+	e.refs++
+	l.mu.Unlock()
+	select {
+	case e.slot <- struct{}{}:
+		return func() { l.letGo(id, e, true) }, nil
+	case <-ctx.Done():
+		l.letGo(id, e, false)
+		return nil, ctx.Err()
+	}
+}
+
+// tryWork takes an attempt's lock if it is free: Recover skips an attempt that
+// a Settle or GiveUp of this process holds.
+func (l *Ledger) tryWork(id string) (release func(), ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.working == nil {
-		l.working = map[string]*sync.Mutex{}
+	e := l.entry(id)
+	select {
+	case e.slot <- struct{}{}:
+		e.refs++
+		return func() { l.letGo(id, e, true) }, true
+	default:
+		if e.refs == 0 {
+			delete(l.working, id)
+		}
+		return nil, false
 	}
-	m := l.working[id]
-	if m == nil {
-		m = &sync.Mutex{}
-		l.working[id] = m
+}
+
+func (l *Ledger) letGo(id string, e *workEntry, held bool) {
+	if held {
+		<-e.slot
 	}
-	return m
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e.refs--; e.refs == 0 && l.working[id] == e {
+		delete(l.working, id)
+	}
+}
+
+// workHeld is how many attempts have a lock entry, for tests.
+func (l *Ledger) workHeld() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.working)
 }
 
 func newLedger(dir string, o Options) (*Ledger, error) {

@@ -83,9 +83,11 @@ func (e *waitError) Error() string {
 // Settle destroys the instance first, which ends a job under way. To give up on
 // a runner that may be taking a job at that moment, use GiveUp.
 func (l *Ledger) Settle(ctx context.Context, id, outcome string, s Settlers) (done bool, err error) {
-	m := l.workLock(id)
-	m.Lock()
-	defer m.Unlock()
+	release, err := l.work(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	return l.settleLocked(ctx, id, outcome, s)
 }
 
@@ -131,9 +133,11 @@ func (l *Ledger) finishedAlready(id string, notFound error) (bool, error) {
 // reason, nothing is destroyed either and the error says why; GiveUp may be
 // called again. Once the runner is gone, the attempt is settled as by Settle.
 func (l *Ledger) GiveUp(ctx context.Context, id, outcome string, s Settlers) (tookJob, done bool, err error) {
-	m := l.workLock(id)
-	m.Lock()
-	defer m.Unlock()
+	release, err := l.work(ctx, id)
+	if err != nil {
+		return false, false, err
+	}
+	defer release()
 	a, err := l.Get(id)
 	if err != nil {
 		return false, false, err
@@ -395,12 +399,23 @@ func (l *Ledger) Recover(ctx context.Context, live Liveness, s Settlers) (Report
 		if a.Owner != l.self || !a.Settling || now.Before(a.NextTry) {
 			continue
 		}
-		m := l.workLock(a.ID)
-		if !m.TryLock() {
+		release, ok := l.tryWork(a.ID)
+		if !ok {
 			continue // a Settle or GiveUp of this process has it
 		}
-		done, err := l.settle(ctx, a, s)
-		m.Unlock()
+		// Read again under the lock: a Settle may have ended it, or retried it
+		// and set a later NextTry, since the list was read.
+		cur, gerr := l.Get(a.ID)
+		if errors.Is(gerr, ErrNotFound) || (gerr == nil && (cur.Owner != l.self || !cur.Settling || now.Before(cur.NextTry))) {
+			release()
+			continue
+		}
+		if gerr != nil {
+			release()
+			return rep, gerr
+		}
+		done, err := l.settle(ctx, cur, s)
+		release()
 		if done {
 			rep.Finished++
 		}
