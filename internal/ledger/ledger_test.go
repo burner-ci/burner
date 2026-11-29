@@ -831,6 +831,8 @@ func TestBeginWriteErrorInLiveProcess(t *testing.T) {
 	}
 }
 
+// Torn lines alone, as repeated crashes mid-append leave, count toward the
+// bound: the next append rotates them away.
 func TestJournalBoundedUnderTornAppends(t *testing.T) {
 	w := newWorld(t)
 	l, err := Open(w.dir, Options{Self: ownerA, Now: w.clock.now, JournalMax: 3})
@@ -838,21 +840,55 @@ func TestJournalBoundedUnderTornAppends(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(w.dir, journalName)
-	for range 40 {
-		if _, err := w.lifecycle(ctx, l, 0); err != nil {
-			t.Fatal(err)
-		}
-		f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if _, err := w.lifecycle(ctx, l, 0); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	for range 30 {
 		f.WriteString(`{"attempt":"torn` + "\n")
-		f.Close()
+	}
+	f.Close()
+	id, err := w.lifecycle(ctx, l, 0) // one good append: 1 good + 30 torn + 1 > 2*3
+	if err != nil {
+		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(path)
-	if lines := strings.Count(string(raw), "\n"); lines > 2*3+2 {
-		t.Fatalf("journal grew to %d lines", lines)
+	if lines := strings.Count(string(raw), "\n"); lines > 3+1 {
+		t.Fatalf("journal holds %d lines after an append over 30 torn ones", lines)
+	}
+	if h, skipped, _ := l.History(5); skipped != 0 || h[len(h)-1].Attempt != id {
+		t.Fatalf("%v skipped %d", h, skipped)
 	}
 }
 
 var ownerC = ProcessOwner(1003, "300.000003")
+
+// Supplies, case by case.
+func TestSuppliesTable(t *testing.T) {
+	base := Attempt{Instance: InstanceCreated, Runner: RunnerRegistered, Phase: PhaseListening}
+	cases := []struct {
+		name string
+		mod  func(a *Attempt)
+		want bool
+	}{
+		{"listening", func(a *Attempt) {}, true},
+		{"starting, no runner yet", func(a *Attempt) { a.Runner, a.Phase = RunnerNone, PhaseStarting }, true},
+		{"giving up, no runner, instance not yet gone", func(a *Attempt) { a.Runner, a.Settling = RunnerNone, true }, false},
+		{"no runner, instance gone", func(a *Attempt) { a.Runner, a.Instance = RunnerNone, InstanceGone }, false},
+		{"settling, runner still registered", func(a *Attempt) { a.Settling = true }, true},
+		{"settling, runner pending", func(a *Attempt) { a.Settling, a.Runner = true, RunnerPending }, true},
+		{"job ended", func(a *Attempt) { a.JobEnded = true }, false},
+		{"runner gone", func(a *Attempt) { a.Runner = RunnerGone }, false},
+		{"running, instance gone, runner busy", func(a *Attempt) { a.Phase, a.Instance, a.Settling = PhaseRunning, InstanceGone, true }, true},
+	}
+	for _, c := range cases {
+		a := base
+		c.mod(&a)
+		if got := a.Supplies(); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
 
 // Power loss: a disk keeps only what was synced, under the names a directory
 // sync made durable. Process A dies at every file operation of a lifecycle,
@@ -870,7 +906,9 @@ func TestPowerLossAtEveryWrite(t *testing.T) {
 	// faults before the operation only, and every 7th fault in B's recovery.
 	bStep, minCases := 1, 5000
 	if testing.Short() {
-		journals, afters, bStep, minCases = journals[2:], afters[:1], 7, 200
+		// existing-journal: the one case where both journal syncs are checked
+		// (a line kept needs a bound above the lines preloaded).
+		journals, afters, bStep, minCases = journals[1:2], afters[:1], 7, 200
 	}
 	cases := 0
 	for _, j := range journals {
