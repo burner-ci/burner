@@ -141,6 +141,30 @@ func resetTime(h http.Header) string {
 	return "later"
 }
 
+// Get fetches an API path into v, under the client's token and redirect rules.
+// A 404 is errors.Is(err, ErrNotFound).
+// path is an absolute path of the API: one that would make another host
+// (".evil.example/x", "@evil.example/x") is refused before the token goes.
+func (c *Client) Get(ctx context.Context, path string, v any) error {
+	base, err := url.Parse(c.Base)
+	if err != nil {
+		return err
+	}
+	u, err := url.Parse(strings.TrimSuffix(c.Base, "/") + path)
+	if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") ||
+		u.Scheme != base.Scheme || u.Host != base.Host || u.User != nil {
+		return fmt.Errorf("%q is not a path of GitHub's API", path)
+	}
+	err = c.get(ctx, path, v)
+	if errors.Is(err, errNotFound) {
+		return fmt.Errorf("%s: %w", path, ErrNotFound)
+	}
+	return err
+}
+
+// ErrNotFound is a path GitHub answers 404 for.
+var ErrNotFound = errors.New("GitHub has nothing there")
+
 // The values of a public repo's fork pull request approval setting.
 const (
 	ApprovalNewToGitHub = "first_time_contributors_new_to_github"

@@ -35,3 +35,7 @@ jobs:
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go test -race -count=1 ${{ matrix.short }} ./...
+      # The Docker environment against the real Docker, with throwaway
+      # instances: on Linux, where GitHub's runners have Docker.
+      - if: matrix.os == 'ubuntu-latest'
+        run: go test -tags docker -count=1 -v ./internal/env/docker
