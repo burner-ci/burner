@@ -634,6 +634,16 @@ func (e *Engine) reconcile(ctx context.Context, t *target) bool {
 		case a.Phase == ledger.PhaseRunning && (i < 0 || !runners[i].Busy):
 			e.c.Ledger.JobEnded(ForgeName, t.Repo.String(), a.RunnerName, "ended while burner wasn't listening")
 			e.logf("%s: %s's job ended while burner wasn't listening", t.Repo, a.RunnerName)
+			e.mu.Lock()
+			_, live := e.cancels[a.ID]
+			if live {
+				e.lingers[a.ID] = e.c.Now().Add(e.c.Linger) // its runner ends on its own, or is ended
+			}
+			e.mu.Unlock()
+			if !live && a.Settling {
+				id := a.ID
+				e.background("settle:"+id, func() { e.settle(ctx, id, "") })
+			}
 		case a.Phase == ledger.PhaseListening && i >= 0 && runners[i].Busy:
 			e.c.Ledger.Running(a.ID)
 		}
@@ -724,7 +734,10 @@ func (e *Engine) start(ctx context.Context, t *target) {
 // served and still admitted, and the template is ready (section 5, step 2).
 // Only then does it take the place, in the ledger.
 func (e *Engine) begin(ctx context.Context, t *target) (ledger.Attempt, bool) {
-	if err := e.admit(ctx, t); err != nil {
+	// Bounded: a check under way holds a place back from other targets.
+	cctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := e.admit(cctx, t); err != nil {
 		e.mu.Lock()
 		refused := t.refused != ""
 		e.mu.Unlock()
@@ -734,7 +747,7 @@ func (e *Engine) begin(ctx context.Context, t *target) (ledger.Attempt, bool) {
 		}
 		return ledger.Attempt{}, false
 	}
-	if err := e.c.Env.Ready(ctx, e.c.Template); err != nil {
+	if err := e.c.Env.Ready(cctx, e.c.Template); err != nil {
 		e.logf("%s: the template isn't ready: %v", t.Repo, err)
 		e.pause(t)
 		return ledger.Attempt{}, false
@@ -883,7 +896,7 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 	e.logf("%s: %s: %s", t.Repo, a.Handle, outcome)
 	// A one-job runner that exits on its own has had its job, whether or not
 	// its "Running job" line was seen.
-	exited := err == nil && !never && ctx.Err() == nil
+	exited := err == nil && !never && ctx.Err() == nil && (code == 0 || hadJob)
 	if gerr == nil && (now.Phase == ledger.PhaseRunning || exited) && !now.JobEnded {
 		e.mu.Lock()
 		t.ended(name, false, e.c.Now())

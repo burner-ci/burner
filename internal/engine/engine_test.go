@@ -45,6 +45,7 @@ type fakeEnv struct {
 	// doesn't exit after its job
 	readyErr, execErr error
 	linger            bool
+	execCode          int // Exec returns it at once, after "listening", when not 0
 	// destroyNeedsCtx: Destroy refuses an ended context, as a real backend's
 	// commands do
 	destroyNeedsCtx bool
@@ -97,10 +98,14 @@ func (e *fakeEnv) Exec(ctx context.Context, handle string, c env.Command, out io
 	e.execs = append(e.execs, c)
 	e.stdin = append(e.stdin, secret)
 	kill := e.kill[handle]
-	hang, aloof, execErr, linger := e.hang, e.aloof, e.execErr, e.linger
+	hang, aloof, execErr, linger, code := e.hang, e.aloof, e.execErr, e.linger, e.execCode
 	e.mu.Unlock()
 	if execErr != nil {
 		return -1, execErr
+	}
+	if code != 0 {
+		fmt.Fprintln(out, lineListening)
+		return code, nil
 	}
 	name := strings.TrimPrefix(secret, "jit-")
 	if !hang {
@@ -173,6 +178,7 @@ type rig struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	cfg    Config
+	en     *Engine
 }
 
 type syncBuf struct {
@@ -224,6 +230,7 @@ func (r *rig) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel, r.done = cancel, make(chan struct{})
 	en := New(r.cfg)
+	r.en = en
 	go func() { en.Run(ctx); close(r.done) }()
 	r.t.Cleanup(func() { r.stop() })
 }
@@ -494,13 +501,7 @@ func TestReconcileAfterReconnect(t *testing.T) {
 		t.Fatal(n)
 	}
 	en.handle(context.Background(), tg, forge.Event{Kind: forge.EventStats, Fresh: true})
-	if !tg.reconcile {
-		t.Fatal("a new session owes no reconcile")
-	}
-	if !en.reconcile(context.Background(), tg) {
-		t.Fatal("not reconciled")
-	}
-	en.wg.Wait()
+	en.wg.Wait() // the reconcile a new session owes, in the background
 	if n, _ := r.l.Supply(ForgeName, repo.String(), tg.Queue); n != 0 {
 		t.Fatalf("still supplying %d after GitHub said the runner is gone", n)
 	}
@@ -848,4 +849,61 @@ func TestRunnerCommandRuns(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(out)) != "got=s3cr3t args=" {
 		t.Fatalf("%v %q", err, out)
 	}
+}
+
+// A runner that exits non-zero before any job is a job that didn't run: the
+// target pauses.
+func TestRunnerExitingEarlyPauses(t *testing.T) {
+	r := newRig(t, 1)
+	r.cfg.Pause = time.Hour
+	r.env.execCode = 1
+	r.start()
+	r.f.AddJob(repo, "burner-linux")
+	r.until("one made", func() bool { _, made, _ := r.env.counts(); return made >= 1 })
+	r.until("paused", func() bool {
+		r.en.mu.Lock()
+		defer r.en.mu.Unlock()
+		return time.Now().Before(r.en.targets[0].pauseUntil)
+	})
+	if _, made, _ := r.env.counts(); made != 1 {
+		t.Fatalf("%d instances for one job, with the target to pause", made)
+	}
+}
+
+// Reconcile, finding the job of a live runner ended, sets it to be ended if it
+// lingers.
+func TestReconcileSetsLinger(t *testing.T) {
+	r := newRig(t, 1)
+	en := New(r.cfg)
+	tg := en.targets[0]
+	a, _ := r.l.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: tg.Queue, Label: "burner-linux",
+		Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 1)
+	r.l.Created(a.ID, strings.Repeat("a", 64))
+	r.l.RunnerRequested(a.ID, tg.Queue+"-abcdefghij")
+	r.l.RunnerRegistered(a.ID, 99)
+	r.l.Listening(a.ID)
+	r.l.Running(a.ID)
+	en.cancels[a.ID] = func() {}
+	if !en.reconcile(context.Background(), tg) {
+		t.Fatal("not reconciled")
+	}
+	if _, ok := en.lingers[a.ID]; !ok {
+		t.Fatal("a live runner whose job ended isn't set to be ended")
+	}
+}
+
+// A job found ended at a reconnect, whose runner lingers, is ended after
+// Linger and its place freed.
+func TestReconciledEndEndsALingeringRunner(t *testing.T) {
+	r := newRig(t, 1)
+	r.cfg.Linger = 100 * time.Millisecond
+	r.env.linger = true
+	r.f.HoldFor = time.Millisecond
+	r.start()
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("runs", func() bool { return r.job(0).State == forgetest.Running })
+	q := r.f.Jobs()[0].QueueID
+	r.f.Kill(q) // the listener goes; the job ends while it is away
+	r.f.Finish(j.ID, "succeeded")
+	r.until("ended and gone", func() bool { live, _, _ := r.env.counts(); return live == 0 && r.ledgerEmpty() })
 }
