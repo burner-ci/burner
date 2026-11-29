@@ -90,6 +90,9 @@ type RepoInfo struct {
 	ApprovalSetting       string
 }
 
+// ErrNoQueue is a queue the forge no longer has: deleted, by burner or by hand.
+var ErrNoQueue = errors.New("the forge has no such queue")
+
 // ErrNoRepo is a repository that doesn't exist, or that the credential can't see.
 var ErrNoRepo = errors.New("no such repository, or the credential can't see it")
 
@@ -161,8 +164,13 @@ type Forge interface {
 	// labels, and returns it.
 	Queue(ctx context.Context, r Repo, name string, labels []string) (Queue, error)
 	DeleteQueue(ctx context.Context, r Repo, id int) error
-	// Watch tells a queue's events until ctx ends; capacity is how many runners
-	// this machine can still start, asked at every poll.
+	// Watch tells a queue's events until ctx ends, or the queue is gone
+	// (ErrNoQueue). capacity is asked before every poll and after every
+	// message: it is the most jobs the forge may have assigned to this queue at
+	// once, running ones included, not its free room. GitHub assigns while its
+	// count of the queue's assigned jobs is below it (seen on 2026-11-29: two
+	// jobs queued, two assigned at capacity 2, one at capacity 1). For a queue
+	// in a pool, it is the queue's own attempts plus the pool's free places.
 	Watch(ctx context.Context, r Repo, q Queue, owner string, capacity func() int, events chan<- Event) error
 	NewRunner(ctx context.Context, r Repo, queueID int, name string) (OneJobRunner, error)
 	Runners(ctx context.Context, r Repo) ([]RunnerInfo, error)

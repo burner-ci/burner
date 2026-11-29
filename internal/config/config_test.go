@@ -260,9 +260,13 @@ func TestServedDanglingSymlink(t *testing.T) {
 	if _, err := LoadServed(fsys.OS{}, dir); !errors.As(err, &ue) {
 		t.Fatalf("a dangling link read as an empty list: %v", err)
 	}
-	// The remedy the message gives works.
+	// The remedy the message gives works: the line it names, in the file.
+	line := fmt.Sprintf("'format = %d'", Format)
+	if !strings.Contains(err.Error(), line) || !strings.Contains(err.Error(), "remove the link") {
+		t.Fatalf("the message gives no remedy: %v", err)
+	}
 	os.MkdirAll(filepath.Dir(target), 0o700)
-	os.WriteFile(target, []byte(fmt.Sprintf("format = %d\n", Format)), 0o600)
+	os.WriteFile(target, []byte(strings.Trim(line, "'")+"\n"), 0o600)
 	if err := UpdateServed(fsys.OS{}, dir, func(s *Served) error {
 		s.Repos = append(s.Repos, Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux"}})
 		return nil

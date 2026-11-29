@@ -222,11 +222,81 @@ func TestRESTCallsKeepTheToken(t *testing.T) {
 	if _, err := f.Runners(context.Background(), demo); !errors.Is(err, ErrOtherHost) {
 		t.Errorf("list: %v", err)
 	}
-	if err := f.RemoveRunner(context.Background(), demo, 1); !errors.Is(err, ErrOtherHost) {
-		t.Errorf("remove: %v", err)
+	if err := f.RemoveRunner(context.Background(), demo, 1); err == nil {
+		t.Errorf("a redirected removal taken as done")
 	}
 	if otherSeen != 0 {
 		t.Fatalf("the other host was asked %d times", otherSeen)
+	}
+}
+
+// A removal GitHub redirects on its own host isn't followed: Go would follow
+// it as a GET, and the GET's 200 would read as the runner removed.
+func TestRedirectedRemoveIsNotDone(t *testing.T) {
+	var deletes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/elsewhere" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		deletes++
+		http.Redirect(w, r, "/elsewhere", http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+	f := &Forge{API: &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { return pat, nil }}}
+	if err := f.RemoveRunner(context.Background(), demo, 1); err == nil {
+		t.Fatal("a redirected DELETE reported as the runner removed")
+	}
+	if deletes != 1 {
+		t.Fatalf("%d deletes", deletes)
+	}
+}
+
+// A 422 is busy only when GitHub says the runner is running a job.
+func TestOther422IsNotBusy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(422)
+		fmt.Fprint(w, `{"message":"Validation Failed"}`)
+	}))
+	defer srv.Close()
+	f := &Forge{API: &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { return pat, nil }}}
+	err := f.RemoveRunner(context.Background(), demo, 1)
+	if err == nil || errors.Is(err, ledger.ErrRunnerBusy) {
+		t.Fatalf("another 422: %v", err)
+	}
+}
+
+// A listing without its list is an error, not "no runner": the ledger would
+// take a runner's absence as proof it's gone.
+func TestRunnersWithoutTheList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"total_count":130}`)
+	}))
+	defer srv.Close()
+	f := &Forge{API: &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { return pat, nil }}}
+	if _, found, err := f.FindRunner(context.Background(), demo, "r1"); err == nil {
+		t.Fatalf("found=%v with no list", found)
+	}
+}
+
+// A path is an absolute path of the API: one that would make another host is
+// refused before the token is attached.
+func TestPathStaysOnTheAPI(t *testing.T) {
+	var asked int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked++ }))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { return pat, nil }}
+	for _, p := range []string{"@evil.example/x", "//evil.example/x", "x", ".evil.example/x"} {
+		var v any
+		if err := c.get(context.Background(), p, &v); err == nil {
+			t.Errorf("%q asked", p)
+		}
+	}
+	if asked != 0 {
+		t.Fatalf("asked %d times", asked)
 	}
 }
 

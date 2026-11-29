@@ -30,7 +30,17 @@ type Forge struct {
 	Transport http.RoundTripper
 	// Backoff is the wait between attempts to open a session.
 	Backoff time.Duration
-	Logger  *slog.Logger
+	// StopGrace is how long a stopped Watch waits for its listener to end and
+	// close its session; past it, Watch returns, and the listener and the
+	// close finish on their own, within RequestBudget.
+	StopGrace time.Duration
+	// RequestBudget bounds each request of the scale-set client, retries
+	// included: an acknowledgement that hangs can't hold a session for long.
+	RequestBudget time.Duration
+	// QueueCheck is how often a Watch asks whether its scale set still exists:
+	// GitHub goes on answering the long poll of a deleted one, with nothing.
+	QueueCheck time.Duration
+	Logger     *slog.Logger
 }
 
 // NewForge is the Forge for github.com, with a token from gh.
@@ -85,12 +95,24 @@ func (f *Forge) scaleset(ctx context.Context, r forge.Repo) (*scaleset.Client, e
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	hc := &http.Client{Timeout: scaleset.DefaultTimeout, Transport: tokenGuard{base: base, token: tok, api: api}}
+	hc := &http.Client{Timeout: time.Minute, Transport: tokenGuard{base: base, token: tok, api: api}}
+	retry := scaleset.DefaultRetryConfig()
+	retry.MaxElapsed = f.RequestBudget
+	if retry.MaxElapsed == 0 {
+		retry.MaxElapsed = 3 * time.Minute // a long poll is under one
+	}
+	// A request the token rule refused is refused again: not retried.
+	retry.ShouldRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+		if errors.Is(err, ErrOtherHost) {
+			return false, err
+		}
+		return scaleset.DefaultShouldRetry(ctx, resp, err)
+	}
 	return scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
 		GitHubConfigURL:     strings.TrimSuffix(f.Web, "/") + "/" + r.String(),
 		PersonalAccessToken: tok,
 		SystemInfo:          scaleset.SystemInfo{System: "burner", Subsystem: "burner", Version: "dev", CommitSHA: "NA"},
-	}, scaleset.WithHTTPClient(hc))
+	}, scaleset.WithHTTPClient(hc), scaleset.WithRetry(retry))
 }
 
 func sameLabels(a, b []string) bool {
@@ -147,12 +169,16 @@ func (f *Forge) Queue(ctx context.Context, r forge.Repo, name string, labels []s
 }
 
 // DeleteQueue deletes a scale set, and the runners still registered on it.
+// Gone already is success.
 func (f *Forge) DeleteQueue(ctx context.Context, r forge.Repo, id int) error {
 	sc, err := f.scaleset(ctx, r)
 	if err != nil {
 		return err
 	}
-	return sc.DeleteRunnerScaleSet(ctx, id)
+	if err := sc.DeleteRunnerScaleSet(ctx, id); err != nil && !errors.Is(err, scaleset.NotFoundError) {
+		return err
+	}
+	return nil
 }
 
 // NewRunner asks GitHub for a one-job runner on a scale set.
@@ -180,7 +206,7 @@ func (f *Forge) Runners(ctx context.Context, r forge.Repo) ([]forge.RunnerInfo, 
 	for page := 1; ; page++ {
 		var resp struct {
 			Total   *int `json:"total_count"`
-			Runners []struct {
+			Runners *[]struct {
 				ID     int64  `json:"id"`
 				Name   string `json:"name"`
 				Status string `json:"status"`
@@ -191,16 +217,16 @@ func (f *Forge) Runners(ctx context.Context, r forge.Repo) ([]forge.RunnerInfo, 
 		if err := f.API.get(ctx, path, &resp); err != nil {
 			return nil, err
 		}
-		if resp.Total == nil {
-			return nil, fmt.Errorf("%s: GitHub's list of runners has no count", r)
+		if resp.Total == nil || resp.Runners == nil {
+			return nil, fmt.Errorf("%s: GitHub's list of runners has no count or no list", r)
 		}
-		for _, x := range resp.Runners {
+		for _, x := range *resp.Runners {
 			if x.ID <= 0 || x.Name == "" {
 				return nil, fmt.Errorf("%s: GitHub listed a runner without an ID or a name", r)
 			}
 			out = append(out, forge.RunnerInfo{ID: x.ID, Name: x.Name, Status: x.Status, Busy: x.Busy})
 		}
-		if len(resp.Runners) < 100 || len(out) >= *resp.Total {
+		if len(*resp.Runners) < 100 || len(out) >= *resp.Total {
 			return out, nil
 		}
 	}
@@ -221,7 +247,8 @@ func (f *Forge) FindRunner(ctx context.Context, r forge.Repo, name string) (int6
 }
 
 // RemoveRunner removes a runner registration. Gone already is success; a runner
-// with a job is not removed (ledger.ErrRunnerBusy).
+// with a job is not removed (ledger.ErrRunnerBusy): GitHub answers 422 and
+// says the runner is still running a job. Another 422 is an error.
 func (f *Forge) RemoveRunner(ctx context.Context, r forge.Repo, id int64) error {
 	err := f.API.request(ctx, http.MethodDelete,
 		fmt.Sprintf("/repos/%s/%s/actions/runners/%d", url.PathEscape(r.Owner), url.PathEscape(r.Name), id), nil)
@@ -229,7 +256,7 @@ func (f *Forge) RemoveRunner(ctx context.Context, r forge.Repo, id int64) error 
 	switch {
 	case err == nil, errors.Is(err, errNotFound):
 		return nil
-	case errors.As(err, &ae) && ae.Status == http.StatusUnprocessableEntity:
+	case errors.As(err, &ae) && ae.Status == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(ae.Message), "running a job"):
 		return fmt.Errorf("%s: runner %d: %w (%s)", r, id, ledger.ErrRunnerBusy, ae.Message)
 	}
 	return err
@@ -260,8 +287,9 @@ func (x runnersOf) RemoveRunner(ctx context.Context, repo string, id int64) erro
 // message session; when GitHub says another holds the scale set (a dead
 // listener's session holds it for over a minute), it says so and tries again.
 // After every new session the first event is the forge's counts with Fresh set:
-// what was missed meanwhile is made up from them. capacity is asked at every
-// poll: how many runners this machine can still start.
+// what was missed meanwhile is made up from them. capacity is the scale set's
+// total, running jobs included (forge.Forge). A scale set that is gone ends
+// Watch with forge.ErrNoQueue. Once Watch has returned it sends nothing more.
 func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner string, capacity func() int, events chan<- forge.Event) error {
 	send := func(e forge.Event) bool {
 		select {
@@ -279,6 +307,10 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 			return true
 		}
 	}
+	grace := f.StopGrace
+	if grace == 0 {
+		grace = 10 * time.Second
+	}
 	for ctx.Err() == nil {
 		sc, err := f.scaleset(ctx, r)
 		if err != nil {
@@ -290,7 +322,10 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 		sess, err := sc.MessageSessionClient(ctx, q.ID, owner)
 		if err != nil {
 			kind := forge.EventDisconnected
-			if errors.Is(err, scaleset.ConflictError) {
+			switch {
+			case errors.Is(err, scaleset.NotFoundError):
+				return fmt.Errorf("%s: scale set %d: %w", r, q.ID, forge.ErrNoQueue)
+			case errors.Is(err, scaleset.ConflictError):
 				kind = forge.EventSessionHeld
 			}
 			if !send(forge.Event{Kind: kind, Err: err}) || !wait() {
@@ -303,12 +338,34 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 			sess.Close(context.WithoutCancel(ctx))
 			return err
 		}
-		err = l.Run(ctx, &scaler{sess: sess, l: l, capacity: capacity, send: send})
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		sess.Close(closeCtx) // the session goes now, not in a minute
-		cancel()
+		ran := make(chan error, 1)
+		go func() {
+			every := f.QueueCheck
+			if every == 0 {
+				every = 5 * time.Minute
+			}
+			err := l.Run(ctx, &scaler{sess: sess, l: l, capacity: capacity, send: send, sc: sc, q: q, every: every, last: time.Now()})
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			sess.Close(closeCtx) // the session goes now, not in a minute
+			cancel()
+			ran <- err
+		}()
+		select {
+		case err = <-ran:
+		case <-ctx.Done():
+			select {
+			case err = <-ran:
+			case <-time.After(grace):
+				// An acknowledgement still going: it ends within the
+				// request budget, and closes the session then.
+				return ctx.Err()
+			}
+		}
 		if ctx.Err() != nil {
 			break
+		}
+		if errors.Is(err, errQueueGone) {
+			return fmt.Errorf("%s: scale set %d: %w", r, q.ID, forge.ErrNoQueue)
 		}
 		if !send(forge.Event{Kind: forge.EventDisconnected, Err: err}) || !wait() {
 			break
@@ -322,7 +379,13 @@ type scaler struct {
 	l        *listener.Listener
 	capacity func() int
 	send     func(forge.Event) bool
+	sc       *scaleset.Client
+	q        forge.Queue
+	every    time.Duration
+	last     time.Time // the last time the scale set was seen to exist
 }
+
+var errQueueGone = errors.New("the scale set is gone")
 
 func stats(s *scaleset.RunnerScaleSetStatistic) forge.Stats {
 	return forge.Stats{Available: s.TotalAvailableJobs, Acquired: s.TotalAcquiredJobs, Assigned: s.TotalAssignedJobs,
@@ -333,9 +396,24 @@ var errStopped = errors.New("stopped")
 
 func (s *scaler) Scale(ctx context.Context, m *scaleset.RunnerScaleSetMessage) error {
 	s.l.SetMaxRunners(max(0, s.capacity()))
+	if time.Since(s.last) >= s.every {
+		// By name: asked by its ID, a deleted scale set answers 200 with
+		// nothing. A failed lookup says nothing either way.
+		ss, err := s.sc.GetRunnerScaleSet(ctx, 1, s.q.Name)
+		switch {
+		case err != nil:
+		case ss == nil || ss.ID != s.q.ID:
+			return errQueueGone
+		default:
+			s.last = time.Now()
+		}
+	}
 	if m == nil {
 		return nil
 	}
+	// Asked again once the message's events are told: the next poll tells
+	// GitHub what they changed.
+	defer func() { s.l.SetMaxRunners(max(0, s.capacity())) }()
 	ok := true
 	if len(m.JobAvailableMessages) > 0 {
 		ids := make([]int64, 0, len(m.JobAvailableMessages))

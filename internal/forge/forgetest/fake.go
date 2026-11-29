@@ -1,8 +1,19 @@
 // Package forgetest has a fake forge that behaves as GitHub's scale sets were
-// seen to on 2026-11-29 (section 7): one session per scale set, and a killed
-// listener's session holding it for a while; "job started" told late; demand
-// that counts running jobs; jobs matched on a scale set's own labels only, in
-// any case. Tests drive jobs and runners through it.
+// seen to on 2026-11-29 (section 7):
+//
+//   - one session per scale set; a killed listener's session, or one GitHub
+//     stopped answering, holds it for a while;
+//   - capacity is the scale set's total: a job is assigned while the scale set
+//     has fewer assigned (running included) than its watcher last said;
+//   - counts come with messages only, and with every new session (fresh);
+//   - "job started" told late, or with the end for a short job;
+//   - an assignment that gets no runner is withdrawn after five minutes (ended,
+//     canceled, no runner) and the job assigned again under a new job ID;
+//   - events a session didn't deliver go to the next session;
+//   - jobs matched on a scale set's own labels only, in any case;
+//   - a runner name is taken once per repo.
+//
+// Tests drive jobs and runners through it.
 package forgetest
 
 import (
@@ -19,12 +30,15 @@ import (
 
 // Fake is the forge. Zero values take GitHub's observed behaviour.
 type Fake struct {
-	// HoldFor is how long a killed listener's session keeps holding its scale
-	// set (GitHub: about 75 seconds).
+	// HoldFor is how long a dead session keeps holding its scale set
+	// (GitHub: 63 to 75 seconds).
 	HoldFor time.Duration
 	// StartedLate is how long "job started" waits after the job started
 	// (GitHub: up to one long poll, about 50 seconds).
 	StartedLate time.Duration
+	// Reassign is how long an assignment waits for a runner before GitHub
+	// withdraws it and assigns the job again (GitHub: 5 minutes).
+	Reassign time.Duration
 	// Poll is the watcher's tick.
 	Poll time.Duration
 	Now  func() time.Time
@@ -42,14 +56,14 @@ type queue struct {
 	q        forge.Queue
 	repo     string
 	session  *session
-	capacity func() int
+	capacity int           // as its watcher last told it
+	pending  []forge.Event // what no session has delivered yet
 }
 
 type session struct {
-	owner  string
-	killed time.Time // zero: alive
-	events []forge.Event
-	kill   chan struct{}
+	owner string
+	dead  time.Time // zero: alive; else when it stopped being listened to
+	kill  chan struct{}
 }
 
 type runner struct {
@@ -63,15 +77,18 @@ type runner struct {
 
 // Job is a job as the fake holds it.
 type Job struct {
-	ID        string
-	Repo      string
-	Labels    []string
-	QueueID   int // 0: not assigned to any scale set
-	State     string
-	Runner    string
-	Result    string
-	started   time.Time
-	toldBegin bool
+	ID         string // the fake's own, for tests to name it by
+	Repo       string
+	Labels     []string
+	QueueID    int    // 0: not assigned to any scale set
+	Assignment string // the job ID the forge tells for its current assignment
+	State      string
+	Runner     string
+	Result     string
+	assignedAt time.Time
+	tries      int
+	started    time.Time
+	toldBegin  bool
 }
 
 // Job states.
@@ -83,7 +100,8 @@ const (
 
 // New is a fake with GitHub's timings and a real clock.
 func New() *Fake {
-	return &Fake{HoldFor: 75 * time.Second, StartedLate: 50 * time.Second, Poll: 10 * time.Millisecond, Now: time.Now,
+	return &Fake{HoldFor: 75 * time.Second, StartedLate: 50 * time.Second, Reassign: 5 * time.Minute,
+		Poll: 10 * time.Millisecond, Now: time.Now,
 		repos: map[string]forge.RepoInfo{}, queues: map[int]*queue{}, runners: map[int64]*runner{}}
 }
 
@@ -98,11 +116,21 @@ func (f *Fake) AddRepo(info forge.RepoInfo) {
 	f.repos[key(info.Repo)] = info
 }
 
-// SetDown makes every call fail, as when GitHub doesn't answer.
+// SetDown makes every call fail, as when GitHub doesn't answer. A session
+// under way ends with it, and holds its scale set for HoldFor from then, as a
+// session that couldn't be closed does.
 func (f *Fake) SetDown(down bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.down = down
+	if down {
+		for _, q := range f.queues {
+			if q.session != nil && q.session.dead.IsZero() {
+				q.session.dead = f.Now()
+				close(q.session.kill)
+			}
+		}
+	}
 }
 
 func (f *Fake) check() error {
@@ -143,11 +171,31 @@ func (f *Fake) Queue(_ context.Context, r forge.Repo, name string, labels []stri
 	return q.q, nil
 }
 
+// queueOf is a queue of repo r, or an error as GitHub's 404.
+func (f *Fake) queueOf(r forge.Repo, id int) (*queue, error) {
+	q, ok := f.queues[id]
+	if !ok || q.repo != key(r) {
+		return nil, fmt.Errorf("fake: %s has no scale set %d: %w", r, id, forge.ErrNoQueue)
+	}
+	return q, nil
+}
+
+// DeleteQueue deletes a scale set and its runners. Gone already is success.
 func (f *Fake) DeleteQueue(_ context.Context, r forge.Repo, id int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.check(); err != nil {
 		return err
+	}
+	q, ok := f.queues[id]
+	if !ok {
+		return nil
+	}
+	if q.repo != key(r) {
+		return fmt.Errorf("fake: scale set %d isn't %s's", id, r)
+	}
+	if q.session != nil && q.session.dead.IsZero() {
+		close(q.session.kill)
 	}
 	delete(f.queues, id)
 	for rid, x := range f.runners {
@@ -155,60 +203,65 @@ func (f *Fake) DeleteQueue(_ context.Context, r forge.Repo, id int) error {
 			delete(f.runners, rid)
 		}
 	}
+	for _, j := range f.jobs {
+		if j.QueueID == id && j.State == Waiting {
+			j.QueueID, j.Assignment = 0, ""
+		}
+	}
 	return nil
 }
 
-// Watch holds the queue's one session and tells its events at every poll.
+// Watch holds the queue's one session and tells its events. capacity is
+// asked before every poll, outside the fake's lock.
 func (f *Fake) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner string, capacity func() int, events chan<- forge.Event) error {
-	send := func(e forge.Event) bool {
-		select {
-		case events <- e:
-			return true
-		case <-ctx.Done():
-			return false
-		}
-	}
 	for {
+		c := capacity()
 		f.mu.Lock()
-		qq, ok := f.queues[q.ID]
-		var held bool
+		qq, err := f.queueOf(r, q.ID)
 		var s *session
+		var kind forge.EventKind
 		switch {
 		case f.down:
-		case !ok:
+			kind = forge.EventDisconnected
+		case err != nil:
 			f.mu.Unlock()
-			return fmt.Errorf("fake: no scale set %d", q.ID)
-		case qq.session != nil && (qq.session.killed.IsZero() || f.Now().Before(qq.session.killed.Add(f.HoldFor))):
-			held = true
+			return err
+		case qq.session != nil && (qq.session.dead.IsZero() || f.Now().Before(qq.session.dead.Add(f.HoldFor))):
+			kind = forge.EventSessionHeld
 		default:
 			s = &session{owner: owner, kill: make(chan struct{})}
-			qq.session, qq.capacity = s, capacity
+			qq.session, qq.capacity = s, c
 			f.assign()
-			s.events = append(s.events, forge.Event{Kind: forge.EventStats, Stats: f.stats(q.ID), Fresh: true})
+			// The counts of a new session come first, then what the last one
+			// didn't deliver.
+			qq.pending = append([]forge.Event{{Kind: forge.EventStats, Stats: f.stats(q.ID), Fresh: true}}, qq.pending...)
 		}
-		down := f.down
 		f.mu.Unlock()
 		if s != nil {
-			err := f.serve(ctx, q.ID, s, send)
+			err := f.serve(ctx, q.ID, s, capacity, events)
 			f.mu.Lock()
-			killed := !s.killed.IsZero()
-			if qq.session == s && !killed {
+			dead := !s.dead.IsZero()
+			gone := f.queues[q.ID] == nil
+			if !dead && qq.session == s {
 				qq.session = nil // closed, as a listener that stops cleanly closes it
 			}
+			down := f.down
 			f.mu.Unlock()
-			if killed {
-				return nil // the listener died: nothing more of it, and its session stays
+			switch {
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case gone:
+				return fmt.Errorf("fake: scale set %d: %w", q.ID, forge.ErrNoQueue)
+			case dead && !down:
+				return nil // the listener was killed: nothing more of it, and its session stays
+			case err != nil:
+				return err
 			}
-			return err
+			continue // GitHub went down: told by the next round
 		}
-		kind := forge.EventSessionHeld
-		if down {
-			kind = forge.EventDisconnected
-		}
-		if !held && !down {
-			continue
-		}
-		if !send(forge.Event{Kind: kind, Err: fmt.Errorf("fake: scale set %d already has an active session", q.ID)}) {
+		select {
+		case events <- forge.Event{Kind: kind, Err: fmt.Errorf("fake: scale set %d: no session (%d)", q.ID, kind)}:
+		case <-ctx.Done():
 			return ctx.Err()
 		}
 		select {
@@ -219,21 +272,43 @@ func (f *Fake) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner str
 	}
 }
 
-// serve tells a session's events until ctx ends (nil after a kill).
-func (f *Fake) serve(ctx context.Context, queueID int, s *session, send func(forge.Event) bool) error {
+// serve delivers a session's events until ctx ends or the session dies.
+// Events not delivered stay with the queue, for the next session.
+func (f *Fake) serve(ctx context.Context, queueID int, s *session, capacity func() int, events chan<- forge.Event) error {
 	for {
+		c := capacity()
 		f.mu.Lock()
+		q, ok := f.queues[queueID]
+		if !ok || q.session != s {
+			f.mu.Unlock()
+			return nil
+		}
+		q.capacity = c
 		f.assign()
 		f.tell()
-		if q, ok := f.queues[queueID]; ok && q.session == s {
-			s.events = append(s.events, forge.Event{Kind: forge.EventStats, Stats: f.stats(queueID)})
+		// Counts come with a message: only when there is something to tell.
+		if len(q.pending) > 0 && q.pending[len(q.pending)-1].Kind != forge.EventStats {
+			q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: f.stats(queueID)})
 		}
-		evs := s.events
-		s.events = nil
+		var e forge.Event
+		has := len(q.pending) > 0
+		if has {
+			e = q.pending[0]
+		}
 		f.mu.Unlock()
-		for _, e := range evs {
-			if !send(e) {
+		if has {
+			select {
+			case events <- e:
+				f.mu.Lock()
+				if q.session == s && len(q.pending) > 0 {
+					q.pending = q.pending[1:] // acknowledged
+				}
+				f.mu.Unlock()
+				continue
+			case <-ctx.Done():
 				return ctx.Err()
+			case <-s.kill:
+				return nil
 			}
 		}
 		select {
@@ -247,19 +322,20 @@ func (f *Fake) serve(ctx context.Context, queueID int, s *session, send func(for
 }
 
 // Kill is the listener of a queue dying without closing its session: its Watch
-// returns and the session keeps holding the scale set for HoldFor.
+// returns, the session keeps holding the scale set for HoldFor, and what it
+// hadn't delivered goes to the next session.
 func (f *Fake) Kill(queueID int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if q, ok := f.queues[queueID]; ok && q.session != nil {
-		q.session.killed = f.Now()
+	if q, ok := f.queues[queueID]; ok && q.session != nil && q.session.dead.IsZero() {
+		q.session.dead = f.Now()
 		close(q.session.kill)
 	}
 }
 
 func (f *Fake) emit(queueID int, e forge.Event) {
-	if q, ok := f.queues[queueID]; ok && q.session != nil && q.session.killed.IsZero() {
-		q.session.events = append(q.session.events, e)
+	if q, ok := f.queues[queueID]; ok {
+		q.pending = append(q.pending, e)
 	}
 }
 
@@ -284,32 +360,43 @@ func (f *Fake) assigned(queueID int) int {
 	return n
 }
 
-// assign gives waiting jobs to a matching scale set that has room (by its
-// watcher's capacity), as GitHub does; a job no scale set with room matches
-// waits in GitHub's own queue.
+// assign is GitHub's side: an assignment no runner took in time is withdrawn;
+// a waiting job goes to a matching scale set with a live session whose count
+// of assigned jobs is below its capacity; an idle runner takes a job of its
+// scale set.
 func (f *Fake) assign() {
+	now := f.Now()
+	for _, j := range f.jobs {
+		if j.State == Waiting && j.QueueID != 0 && !now.Before(j.assignedAt.Add(f.Reassign)) {
+			f.emit(j.QueueID, forge.Event{Kind: forge.EventJobEnded, JobID: j.Assignment, Result: "canceled"})
+			j.QueueID, j.Assignment = 0, ""
+		}
+	}
 	for _, j := range f.jobs {
 		if j.State != Waiting || j.QueueID != 0 {
 			continue
 		}
 		for _, id := range f.queueIDs() {
 			q := f.queues[id]
-			if q.repo != j.Repo || !matches(j.Labels, q.q.Labels) || q.session == nil || !q.session.killed.IsZero() {
+			if q.repo != j.Repo || !matches(j.Labels, q.q.Labels) || q.session == nil || !q.session.dead.IsZero() {
 				continue
 			}
-			room := 0
-			if q.capacity != nil {
-				room = q.capacity()
-			}
-			if f.assigned(id) >= room+f.running(id) {
+			if f.assigned(id) >= q.capacity {
 				continue
 			}
-			j.QueueID = id
-			f.emit(id, forge.Event{Kind: forge.EventJobAssigned, JobID: j.ID, Labels: j.Labels})
+			j.tries++
+			j.QueueID, j.assignedAt = id, now
+			j.Assignment = fmt.Sprintf("%s.%d", j.ID, j.tries)
+			f.emit(id, forge.Event{Kind: forge.EventJobAssigned, JobID: j.Assignment, Labels: j.Labels})
 			break
 		}
 	}
-	// An idle online runner of the scale set takes any of its assigned jobs.
+	f.take()
+}
+
+// take: an idle online runner of a scale set takes any of its assigned jobs.
+// It happens on GitHub's side, listener or not.
+func (f *Fake) take() {
 	for _, j := range f.jobs {
 		if j.State != Waiting || j.QueueID == 0 {
 			continue
@@ -338,7 +425,7 @@ func (f *Fake) tell() {
 	for _, j := range f.jobs {
 		if j.State == Running && !j.toldBegin && !f.Now().Before(j.started.Add(f.StartedLate)) {
 			j.toldBegin = true
-			f.emit(j.QueueID, forge.Event{Kind: forge.EventJobStarted, JobID: j.ID, RunnerName: j.Runner})
+			f.emit(j.QueueID, forge.Event{Kind: forge.EventJobStarted, JobID: j.Assignment, RunnerName: j.Runner})
 		}
 	}
 }
@@ -376,17 +463,19 @@ func (f *Fake) runnerList() []*runner {
 	return out
 }
 
-// AddJob queues a job on a repo with the labels it asks for.
-func (f *Fake) AddJob(r forge.Repo, labels ...string) *Job {
+// AddJob queues a job on a repo with the labels it asks for, and returns a
+// copy of it; Jobs gives its state later.
+func (f *Fake) AddJob(r forge.Repo, labels ...string) Job {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextID++
 	j := &Job{ID: fmt.Sprintf("job-%d", f.nextID), Repo: key(r), Labels: labels, State: Waiting}
 	f.jobs = append(f.jobs, j)
-	return j
+	return *j
 }
 
-// Online is a runner starting: it listens, and takes a job of its scale set.
+// Online is a runner starting: it listens, and takes a job of its scale set at
+// once if there is one.
 func (f *Fake) Online(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -395,9 +484,11 @@ func (f *Fake) Online(name string) {
 			x.online = true
 		}
 	}
+	f.take()
 }
 
-// Finish ends a running job; the one-job runner removes its own registration.
+// Finish ends a job; a running one's one-job runner removes its own
+// registration.
 func (f *Fake) Finish(jobID, result string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -410,7 +501,7 @@ func (f *Fake) Finish(jobID, result string) {
 		if wasRunning {
 			if !j.toldBegin {
 				j.toldBegin = true // told with its end, as GitHub does for a short job
-				f.emit(j.QueueID, forge.Event{Kind: forge.EventJobStarted, JobID: j.ID, RunnerName: j.Runner})
+				f.emit(j.QueueID, forge.Event{Kind: forge.EventJobStarted, JobID: j.Assignment, RunnerName: j.Runner})
 			}
 			for id, x := range f.runners {
 				if x.job == j {
@@ -419,7 +510,7 @@ func (f *Fake) Finish(jobID, result string) {
 			}
 		}
 		if j.QueueID != 0 {
-			f.emit(j.QueueID, forge.Event{Kind: forge.EventJobEnded, JobID: j.ID, RunnerName: j.Runner, Result: result})
+			f.emit(j.QueueID, forge.Event{Kind: forge.EventJobEnded, JobID: j.Assignment, RunnerName: j.Runner, Result: result})
 		}
 	}
 }
@@ -438,14 +529,21 @@ func (f *Fake) Jobs() []Job {
 	return out
 }
 
+// NewRunner registers a one-job runner on a scale set of the repo. A name the
+// repo has already is refused, as GitHub does.
 func (f *Fake) NewRunner(_ context.Context, r forge.Repo, queueID int, name string) (forge.OneJobRunner, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.check(); err != nil {
 		return forge.OneJobRunner{}, err
 	}
-	if _, ok := f.queues[queueID]; !ok {
-		return forge.OneJobRunner{}, fmt.Errorf("fake: no scale set %d", queueID)
+	if _, err := f.queueOf(r, queueID); err != nil {
+		return forge.OneJobRunner{}, err
+	}
+	for _, x := range f.runners {
+		if x.repo == key(r) && strings.EqualFold(x.name, name) {
+			return forge.OneJobRunner{}, fmt.Errorf("fake: %s already has a runner named %s", r, name)
+		}
 	}
 	f.nextID++
 	f.runners[f.nextID] = &runner{id: f.nextID, name: name, repo: key(r), queueID: queueID}
@@ -484,6 +582,8 @@ func (f *Fake) FindRunner(ctx context.Context, r forge.Repo, name string) (int64
 	return 0, false, nil
 }
 
+// RemoveRunner removes a runner of the repo. Gone already, or never the
+// repo's, is "nothing there" for that repo: success.
 func (f *Fake) RemoveRunner(_ context.Context, r forge.Repo, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -491,7 +591,7 @@ func (f *Fake) RemoveRunner(_ context.Context, r forge.Repo, id int64) error {
 		return err
 	}
 	x, ok := f.runners[id]
-	if !ok {
+	if !ok || x.repo != key(r) {
 		return nil
 	}
 	if x.job != nil {
