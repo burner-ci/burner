@@ -22,21 +22,21 @@ var version = "dev"
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	path, err := config.DefaultPath()
+	dir, err := config.DefaultDir()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "burner: finding the config:", err)
 		os.Exit(1)
 	}
 	os.Exit(cli.Run(ctx, os.Args[1:], cli.Deps{
-		ConfigPath: path,
-		FS:         fsys.OS{},
-		GitHub:     github.New(),
-		Remote:     originRemote,
-		GOOS:       runtime.GOOS,
-		GOARCH:     runtime.GOARCH,
-		Stdout:     os.Stdout,
-		Stderr:     os.Stderr,
-		Version:    version,
+		ConfigDir: dir,
+		FS:        fsys.OS{},
+		GitHub:    github.New(),
+		Remote:    originRemote,
+		GOOS:      runtime.GOOS,
+		GOARCH:    runtime.GOARCH,
+		Stdout:    os.Stdout,
+		Stderr:    os.Stderr,
+		Version:   version,
 	}))
 }
 

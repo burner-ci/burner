@@ -1,18 +1,26 @@
-// Package config is burner's per-machine configuration: the repositories served
-// here, their environments, and the pools' sizes. It is a TOML file that
-// `burner add` and `burner remove` write and the user may edit by hand.
+// Package config is burner's per-machine configuration, in two files in one
+// directory (~/.config/burner, or $XDG_CONFIG_HOME/burner):
 //
-// A config that can't be read changes nothing: it is never written over, and
-// what reads it keeps what it had.
+//   - config.toml, the user's settings (the pools' sizes). Edited by hand,
+//     never written by burner.
+//   - repos.toml, the repositories served here. Written by burner add and
+//     burner remove only.
+//
+// Both are read strictly: a key burner doesn't know, in any case but its own,
+// makes the file unusable. A file that can't be used changes nothing: it is
+// never written over, and what reads it keeps what it had. Its error names the
+// file and the line.
 package config
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -22,8 +30,15 @@ import (
 	"github.com/burner-ci/burner/internal/fsys"
 )
 
-// Format is the version of the config this code writes, and the newest it reads.
+// Format is the version of both files this code reads up to, and of repos.toml
+// as it writes it.
 const Format = 1
+
+// File names in the config directory.
+const (
+	SettingsFile = "config.toml"
+	ReposFile    = "repos.toml"
+)
 
 // The environments, as section 4 of the design names them.
 const (
@@ -44,18 +59,51 @@ const (
 	MaxMacOSVMs = 2
 )
 
-// Config is the file.
-type Config struct {
-	Format int    `toml:"format"`
-	Pools  Pools  `toml:"pools,omitempty"`
-	Repos  []Repo `toml:"repo"`
+// DefaultDir is ~/.config/burner, or $XDG_CONFIG_HOME/burner when that is set
+// to an absolute path.
+func DefaultDir() (string, error) {
+	if x := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(x) {
+		return filepath.Join(x, "burner"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "burner"), nil
+}
+
+// UnreadableError is a file that can't be used. Nothing is written over it.
+type UnreadableError struct {
+	Path   string
+	Line   int // 0 when no one line is at fault
+	Reason string
+	Err    error
+}
+
+func (e *UnreadableError) Error() string {
+	at := e.Path
+	if e.Line > 0 {
+		at = fmt.Sprintf("%s, line %d", e.Path, e.Line)
+	}
+	return fmt.Sprintf("%s can't be used: %s. Nothing was changed: fix the file, and burner reads it again", at, e.Reason)
+}
+
+func (e *UnreadableError) Unwrap() error { return e.Err }
+
+// ErrNewerFormat is a file written by a newer burner.
+var ErrNewerFormat = errors.New("written by a newer version of burner")
+
+// Settings is config.toml.
+type Settings struct {
+	Format int   `toml:"format"`
+	Pools  Pools `toml:"pools"`
 }
 
 // Pools are the limits. Absent means the default.
 type Pools struct {
-	Containers *int `toml:"containers,omitempty"`
-	LinuxVMs   *int `toml:"linux-vm,omitempty"`
-	MacOSVMs   *int `toml:"macos,omitempty"`
+	Containers *int `toml:"containers"`
+	LinuxVMs   *int `toml:"linux-vm"`
+	MacOSVMs   *int `toml:"macos"`
 }
 
 // Size is the size of the pool an environment draws from.
@@ -77,201 +125,277 @@ func (p Pools) Size(env string) int {
 	return 0
 }
 
-// Repo is one repository served here.
+// Served is repos.toml.
+type Served struct {
+	Format int    `toml:"format"`
+	Repos  []Repo `toml:"repo"`
+}
+
+// Repo is one repository served here. It is the forge's repository with that
+// ID: the name is what it was last called, kept for people and for messages.
 type Repo struct {
-	Name  string   `toml:"name"`  // owner/name
+	Name  string   `toml:"name"`  // owner/name, as last seen
+	ID    int64    `toml:"id"`    // the forge's numeric ID: what identifies it
 	Forge string   `toml:"forge"` // "github"
 	Envs  []string `toml:"envs"`
 	// Public is the opt-in for a public repository (burner add --public).
 	Public bool `toml:"public,omitempty"`
 }
 
-// Find returns the index of a repository, compared in any case, or -1.
-func (c *Config) Find(forgeName string, r forge.Repo) int {
-	for i, x := range c.Repos {
-		if x.Forge != forgeName {
-			continue
-		}
-		if xr, err := forge.ParseRepo(x.Name); err == nil && xr.Equal(r) {
-			return i
-		}
-	}
-	return -1
+// FindID returns the index of the repository with that forge ID, or -1.
+func (s *Served) FindID(forgeName string, id int64) int {
+	return slices.IndexFunc(s.Repos, func(r Repo) bool { return r.Forge == forgeName && r.ID == id })
 }
 
-// UnreadableError is a config that can't be used. Nothing is written over it.
-type UnreadableError struct {
-	Path   string
-	Reason string
-	Err    error
+// FindName returns the index of the repository last seen under that name,
+// compared in any case, or -1.
+func (s *Served) FindName(forgeName string, name forge.Repo) int {
+	return slices.IndexFunc(s.Repos, func(r Repo) bool {
+		x, err := forge.ParseRepo(r.Name)
+		return r.Forge == forgeName && err == nil && x.Equal(name)
+	})
 }
 
-func (e *UnreadableError) Error() string {
-	return fmt.Sprintf("the config %s can't be used: %s. Nothing was changed: fix the file, and burner reads it again",
-		e.Path, e.Reason)
-}
-
-func (e *UnreadableError) Unwrap() error { return e.Err }
-
-// ErrNewerFormat is a config written by a newer burner.
-var ErrNewerFormat = errors.New("written by a newer version of burner")
-
-// DefaultPath is ~/.config/burner/config.toml, or under $XDG_CONFIG_HOME when
-// that is set to an absolute path.
-func DefaultPath() (string, error) {
-	if x := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(x) {
-		return filepath.Join(x, "burner", "config.toml"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".config", "burner", "config.toml"), nil
-}
-
-// Load reads the config at path. A missing file is an empty config.
-func Load(fsy fsys.FS, path string) (*Config, error) {
+// LoadSettings reads config.toml in dir. A missing file is all defaults.
+func LoadSettings(fsy fsys.FS, dir string) (*Settings, error) {
+	path := filepath.Join(dir, SettingsFile)
 	data, err := fsy.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return &Config{Format: Format}, nil
+		return &Settings{Format: Format}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading the config: %w", err)
+		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
-	return parse(path, data)
+	var s Settings
+	allowed := []string{"format", "pools", "pools.containers", "pools.linux-vm", "pools.macos"}
+	if err := decode(path, data, &s, allowed); err != nil {
+		return nil, err
+	}
+	for _, p := range []struct {
+		key string
+		v   *int
+		max int
+	}{{"containers", s.Pools.Containers, 1000}, {"linux-vm", s.Pools.LinuxVMs, 100}, {"macos", s.Pools.MacOSVMs, MaxMacOSVMs}} {
+		if p.v != nil && (*p.v < 0 || *p.v > p.max) {
+			return nil, &UnreadableError{Path: path, Line: keyLine(data, "pools", p.key),
+				Reason: fmt.Sprintf("pools.%s is %d; it must be from 0 to %d", p.key, *p.v, p.max)}
+		}
+	}
+	return &s, nil
 }
 
-func parse(path string, data []byte) (*Config, error) {
-	bad := func(format string, args ...any) error {
-		return &UnreadableError{Path: path, Reason: fmt.Sprintf(format, args...)}
+// LoadServed reads repos.toml in dir. A missing file serves nothing.
+func LoadServed(fsy fsys.FS, dir string) (*Served, error) {
+	path := filepath.Join(dir, ReposFile)
+	data, err := fsy.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &Served{Format: Format}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return parseServed(path, data)
+}
+
+func parseServed(path string, data []byte) (*Served, error) {
+	var s Served
+	allowed := []string{"format", "repo", "repo.name", "repo.id", "repo.forge", "repo.envs", "repo.public"}
+	if err := decode(path, data, &s, allowed); err != nil {
+		return nil, err
+	}
+	for i := range s.Repos {
+		if s.Repos[i].Forge == "" {
+			s.Repos[i].Forge = "github"
+		}
+	}
+	if i, err := s.validate(); err != nil {
+		return nil, &UnreadableError{Path: path, Line: tableLine(data, "repo", i), Reason: err.Error()}
+	}
+	return &s, nil
+}
+
+// validate checks repos.toml's content; i is the entry at fault.
+func (s *Served) validate() (int, error) {
+	ids := map[string]bool{}
+	names := map[string]bool{}
+	for i, r := range s.Repos {
+		repo, err := forge.ParseRepo(r.Name)
+		if err != nil {
+			return i, err
+		}
+		if r.Forge != "github" {
+			return i, fmt.Errorf("%s: forge %q isn't supported (only github, for now)", r.Name, r.Forge)
+		}
+		if r.ID <= 0 {
+			return i, fmt.Errorf("%s has no repository ID", r.Name)
+		}
+		idKey := fmt.Sprintf("%s:%d", r.Forge, r.ID)
+		nameKey := r.Forge + ":" + strings.ToLower(repo.String())
+		if ids[idKey] || names[nameKey] {
+			return i, fmt.Errorf("%s is listed twice", r.Name)
+		}
+		ids[idKey], names[nameKey] = true, true
+		if len(r.Envs) == 0 {
+			return i, fmt.Errorf("%s has no environment", r.Name)
+		}
+		seen := map[string]bool{}
+		for _, e := range r.Envs {
+			if !slices.Contains(Envs, e) {
+				return i, fmt.Errorf("%s: unknown environment %q (the environments are %s)", r.Name, e, strings.Join(Envs, ", "))
+			}
+			if seen[e] {
+				return i, fmt.Errorf("%s lists %s twice", r.Name, e)
+			}
+			seen[e] = true
+		}
+	}
+	return -1, nil
+}
+
+// decode reads a TOML file into v, strictly: every key must be one of allowed,
+// in that exact case (TOML keys are case-sensitive, though the decoder matches
+// fields in any case), and the format must be known.
+func decode(path string, data []byte, v any, allowed []string) error {
+	bad := func(line int, format string, args ...any) error {
+		return &UnreadableError{Path: path, Line: line, Reason: fmt.Sprintf(format, args...)}
 	}
 	var head struct {
 		Format *int `toml:"format"`
 	}
-	if _, err := toml.Decode(string(data), &head); err != nil {
-		return nil, bad("it isn't valid TOML: %v", err)
-	}
-	if head.Format == nil {
-		return nil, bad("it has no format version (format = %d)", Format)
-	}
-	if *head.Format > Format {
-		return nil, &UnreadableError{Path: path, Err: ErrNewerFormat, Reason: fmt.Sprintf(
-			"it is in format %d, %s; this one reads up to format %d", *head.Format, ErrNewerFormat, Format)}
-	}
-	if *head.Format < 1 {
-		return nil, bad("format %d doesn't exist", *head.Format)
-	}
-	var c Config
-	md, err := toml.Decode(string(data), &c)
+	md, err := toml.Decode(string(data), &head)
 	if err != nil {
-		return nil, bad("%v", err)
+		var pe toml.ParseError
+		if errors.As(err, &pe) {
+			return bad(parseLine(data, pe), "it isn't valid TOML: %s", pe.Message)
+		}
+		return bad(0, "it isn't valid TOML: %v", err)
 	}
-	if und := md.Undecoded(); len(und) > 0 {
-		keys := make([]string, len(und))
-		for i, k := range und {
-			keys[i] = k.String()
-		}
-		return nil, bad("it has settings burner doesn't know: %s", strings.Join(keys, ", "))
-	}
-	for i := range c.Repos {
-		if c.Repos[i].Forge == "" {
-			c.Repos[i].Forge = "github"
-		}
-	}
-	if err := c.Validate(); err != nil {
-		return nil, bad("%v", err)
-	}
-	return &c, nil
-}
-
-// Validate checks what a config must satisfy.
-func (c *Config) Validate() error {
-	for _, p := range []struct {
-		name string
-		v    *int
-		max  int
-	}{{"containers", c.Pools.Containers, 1000}, {"linux-vm", c.Pools.LinuxVMs, 100}, {"macos", c.Pools.MacOSVMs, MaxMacOSVMs}} {
-		if p.v != nil && (*p.v < 0 || *p.v > p.max) {
-			return fmt.Errorf("pools.%s is %d; it must be from 0 to %d", p.name, *p.v, p.max)
-		}
-	}
-	seen := map[string]bool{}
-	for _, r := range c.Repos {
-		repo, err := forge.ParseRepo(r.Name)
-		if err != nil {
-			return err
-		}
-		if r.Forge != "github" {
-			return fmt.Errorf("%s: forge %q isn't supported (only github, for now)", r.Name, r.Forge)
-		}
-		key := r.Forge + ":" + strings.ToLower(repo.String())
-		if seen[key] {
-			return fmt.Errorf("%s is listed twice", r.Name)
-		}
-		seen[key] = true
-		if len(r.Envs) == 0 {
-			return fmt.Errorf("%s has no environment", r.Name)
-		}
-		envs := map[string]bool{}
-		for _, e := range r.Envs {
-			if !slices.Contains(Envs, e) {
-				return fmt.Errorf("%s: unknown environment %q (the environments are %s)", r.Name, e, strings.Join(Envs, ", "))
+	for _, k := range md.Keys() {
+		if !slices.Contains(allowed, k.String()) {
+			parent, key := "", k.String()
+			if len(k) > 1 {
+				parent, key = strings.Join(k[:len(k)-1], "."), k[len(k)-1]
 			}
-			if envs[e] {
-				return fmt.Errorf("%s lists %s twice", r.Name, e)
+			line := keyLine(data, parent, key)
+			if line == 0 {
+				line = tableLine(data, k.String(), 0)
 			}
-			envs[e] = true
+			return bad(line, "it has a setting burner doesn't know: %q (keys are case-sensitive)", k.String())
 		}
+	}
+	switch f := head.Format; {
+	case f == nil || !md.IsDefined("format"):
+		return bad(0, "it has no format version (format = %d)", Format)
+	case *f > Format:
+		return &UnreadableError{Path: path, Line: keyLine(data, "", "format"), Err: ErrNewerFormat,
+			Reason: fmt.Sprintf("it is in format %d, %s; this one reads up to format %d", *f, ErrNewerFormat, Format)}
+	case *f < 1:
+		return bad(keyLine(data, "", "format"), "format %d doesn't exist", *f)
+	}
+	if _, err := toml.Decode(string(data), v); err != nil {
+		var pe toml.ParseError
+		if errors.As(err, &pe) {
+			return bad(parseLine(data, pe), "%s", pe.Message)
+		}
+		return bad(0, "%v", err)
 	}
 	return nil
 }
 
-const header = `# burner's configuration for this machine. burner add and burner remove write
-# it; it may be edited by hand too, but they keep its settings, not comments.
+// parseLine is the line of a parse error, from its byte offset: the parser
+// counts the newline that ends a line as the next one.
+func parseLine(data []byte, pe toml.ParseError) int {
+	if st := pe.Position.Start; st >= 0 && st <= len(data) {
+		return 1 + bytes.Count(data[:st], []byte("\n"))
+	}
+	return pe.Position.Line
+}
+
+var tableRE = regexp.MustCompile(`^\s*\[\[?\s*([A-Za-z0-9_.-]+)\s*\]\]?`)
+
+// keyLine is the 1-based line where key is set under table (the root for ""),
+// or 0. It reads the file as burner and people write it: one key per line.
+func keyLine(data []byte, table, key string) int {
+	cur := ""
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for n := 1; sc.Scan(); n++ {
+		line := sc.Text()
+		if m := tableRE.FindStringSubmatch(line); m != nil {
+			cur = m[1]
+			continue
+		}
+		k, _, ok := strings.Cut(line, "=")
+		if ok && cur == table && strings.Trim(strings.TrimSpace(k), `"'`) == key {
+			return n
+		}
+	}
+	return 0
+}
+
+// tableLine is the line of the i-th header of table ([table] or [[table]]), or 0.
+func tableLine(data []byte, table string, i int) int {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	seen := 0
+	for n := 1; sc.Scan(); n++ {
+		if m := tableRE.FindStringSubmatch(sc.Text()); m != nil && m[1] == table {
+			if seen == i {
+				return n
+			}
+			seen++
+		}
+	}
+	return 0
+}
+
+const reposHeader = `# The repositories burner serves on this machine. Written by burner add and
+# burner remove: change it with them. Settings belong in config.toml.
 `
 
-// Encode writes the config as TOML.
-func (c *Config) Encode() ([]byte, error) {
-	c.Format = Format
+func (s *Served) encode() ([]byte, error) {
+	s.Format = Format
 	var buf bytes.Buffer
-	buf.WriteString(header)
+	buf.WriteString(reposHeader)
 	enc := toml.NewEncoder(&buf)
 	enc.Indent = ""
-	if err := enc.Encode(c); err != nil {
+	if err := enc.Encode(s); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-// Update reads the config, lets fn change it, and writes it back, under a lock
-// held across processes. Nothing is written when the config can't be read, when
-// fn fails, or when the result isn't valid.
-func Update(fsy fsys.FS, path string, fn func(c *Config) error) error {
-	if err := fsy.MkdirAll(filepath.Dir(path)); err != nil {
+// UpdateServed reads repos.toml, lets fn change it, and writes it back, under a
+// lock held across processes. Nothing is written when it can't be read, when fn
+// fails, or when the result isn't valid. A repos.toml that is a symbolic link is
+// written where it points, and stays a link.
+func UpdateServed(fsy fsys.FS, dir string, fn func(s *Served) error) error {
+	if err := fsy.MkdirAll(dir); err != nil {
 		return err
 	}
-	unlock, err := fsy.Lock(path + ".lock")
+	unlock, err := fsy.Lock(filepath.Join(dir, ReposFile+".lock"))
 	if err != nil {
-		return fmt.Errorf("locking the config: %w", err)
+		return fmt.Errorf("locking %s: %w", ReposFile, err)
 	}
 	defer unlock()
-	c, err := Load(fsy, path)
+	s, err := LoadServed(fsy, dir)
 	if err != nil {
 		return err
 	}
-	if err := fn(c); err != nil {
+	if err := fn(s); err != nil {
 		return err
 	}
-	if err := c.Validate(); err != nil {
+	if _, err := s.validate(); err != nil {
 		return err
 	}
-	data, err := c.Encode()
+	data, err := s.encode()
 	if err != nil {
 		return err
 	}
-	// What is written must read back the same: a check against encoding bugs.
-	if _, err := parse(path, data); err != nil {
-		return fmt.Errorf("burner made a config it can't read back (a bug): %w", err)
+	path := filepath.Join(dir, ReposFile)
+	if _, err := parseServed(path, data); err != nil {
+		return fmt.Errorf("burner made a %s it can't read back (a bug): %w", ReposFile, err)
+	}
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
 	}
 	return fsys.WriteFileAtomic(fsy, path, data)
 }

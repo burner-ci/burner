@@ -63,3 +63,21 @@ func TestAdmit(t *testing.T) {
 		}
 	}
 }
+
+// Before a job: the name must still be the repository added.
+func TestAdmitServed(t *testing.T) {
+	info := forge.RepoInfo{ID: 42, Repo: forge.Repo{Owner: "octo", Name: "demo"}, Visibility: forge.Private, Admin: true,
+		ActionsEnabled: true}
+	if _, err := AdmitServed(info, 42, false); err != nil {
+		t.Fatal(err)
+	}
+	var r *Refusal
+	if _, err := AdmitServed(info, 41, false); !errors.As(err, &r) || !strings.Contains(r.Reason, "another repository") {
+		t.Fatalf("a name taken by another repository: %v", err)
+	}
+	pub := info
+	pub.Visibility = forge.Public
+	if _, err := AdmitServed(pub, 42, false); err == nil {
+		t.Fatal("the same repo, now public, without the opt-in")
+	}
+}

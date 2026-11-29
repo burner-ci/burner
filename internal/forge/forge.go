@@ -23,7 +23,9 @@ func (r Repo) Equal(o Repo) bool {
 }
 
 var (
-	ownerRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	// Owners are letters, digits and hyphens; Enterprise Managed Users add an
+	// underscore and a short code (name_shortcode).
+	ownerRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,98}[A-Za-z0-9])?$`)
 	nameRE  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 )
 
@@ -71,6 +73,9 @@ const (
 
 // RepoInfo is what a forge says of a repository.
 type RepoInfo struct {
+	// ID is the forge's numeric ID: what identifies the repository, through
+	// renames and transfers. A name can later belong to another repository.
+	ID         int64
 	Repo       Repo   // as the forge spells it (after a rename, the new name)
 	Visibility string // Private, Public or Internal
 	Admin      bool   // burner's credential administers it: it can register runners

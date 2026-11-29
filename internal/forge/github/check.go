@@ -32,6 +32,30 @@ func New() *Client {
 	return &Client{Base: API, HTTP: &http.Client{Timeout: 30 * time.Second}, Token: TokenFromGH}
 }
 
+// ErrOtherHost is a redirect away from the API's host. The token goes to that
+// host only, whatever the HTTP client would do: such a redirect is refused.
+var ErrOtherHost = errors.New("GitHub redirected to another host, and burner's token goes to its API host only")
+
+// client is c.HTTP with burner's redirect rule: a redirect is followed only to
+// the API's own scheme, host and port, so the token is never sent elsewhere.
+func (c *Client) client() *http.Client {
+	hc := http.Client{}
+	if c.HTTP != nil {
+		hc = *c.HTTP
+	}
+	base, _ := url.Parse(c.Base)
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if base == nil || req.URL.Scheme != base.Scheme || req.URL.Host != base.Host {
+			return fmt.Errorf("%w (%s)", ErrOtherHost, req.URL.Host)
+		}
+		if len(via) >= 5 {
+			return errors.New("GitHub redirected too many times")
+		}
+		return nil
+	}
+	return &hc
+}
+
 // ErrRateLimited is GitHub refusing calls until its limit resets.
 var ErrRateLimited = errors.New("GitHub's rate limit for this token is used up")
 
@@ -65,7 +89,7 @@ func (c *Client) get(ctx context.Context, path string, v any) error {
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("User-Agent", "burner")
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.client().Do(req)
 	if err != nil {
 		return fmt.Errorf("asking GitHub: %w", err)
 	}
@@ -123,6 +147,7 @@ const (
 func (c *Client) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error) {
 	base := "/repos/" + url.PathEscape(r.Owner) + "/" + url.PathEscape(r.Name)
 	var repo struct {
+		ID          *int64  `json:"id"`
 		FullName    *string `json:"full_name"`
 		Private     *bool   `json:"private"`
 		Visibility  string  `json:"visibility"`
@@ -134,14 +159,17 @@ func (c *Client) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error
 	if err := c.get(ctx, base, &repo); err != nil {
 		return forge.RepoInfo{}, fmt.Errorf("%s: %w", r, err)
 	}
-	if repo.FullName == nil || repo.Private == nil || repo.Permissions == nil || repo.Permissions.Admin == nil {
-		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub's answer lacks the repo's name, visibility or permissions", r)
+	if repo.ID == nil || repo.FullName == nil || repo.Private == nil || repo.Permissions == nil || repo.Permissions.Admin == nil {
+		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub's answer lacks the repo's ID, name, visibility or permissions", r)
+	}
+	if *repo.ID <= 0 {
+		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub gave it the ID %d", r, *repo.ID)
 	}
 	name, err := forge.ParseRepo(*repo.FullName)
 	if err != nil {
 		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub named it oddly: %w", r, err)
 	}
-	info := forge.RepoInfo{Repo: name, Admin: *repo.Permissions.Admin, Archived: repo.Archived}
+	info := forge.RepoInfo{ID: *repo.ID, Repo: name, Admin: *repo.Permissions.Admin, Archived: repo.Archived}
 	switch {
 	case repo.Visibility == forge.Private || repo.Visibility == forge.Public || repo.Visibility == forge.Internal:
 		info.Visibility = repo.Visibility
@@ -152,7 +180,9 @@ func (c *Client) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error
 	default:
 		return forge.RepoInfo{}, fmt.Errorf("%s: unknown visibility %q", r, repo.Visibility)
 	}
-	if (info.Visibility == forge.Private) != *repo.Private {
+	// An internal repository is reported as private too: only private and public
+	// must agree with the flag.
+	if (info.Visibility == forge.Private && !*repo.Private) || (info.Visibility == forge.Public && *repo.Private) {
 		return forge.RepoInfo{}, fmt.Errorf("%s: GitHub's answer contradicts itself on visibility", r)
 	}
 	if !info.Admin {

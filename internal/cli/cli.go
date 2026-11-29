@@ -22,9 +22,9 @@ type Checker interface {
 
 // Deps are what the commands touch, so tests can give fakes.
 type Deps struct {
-	ConfigPath string
-	FS         fsys.FS
-	GitHub     Checker
+	ConfigDir string // holds config.toml and repos.toml
+	FS        fsys.FS
+	GitHub    Checker
 	// Remote returns the URL of the origin remote of the checkout we're in.
 	Remote         func(ctx context.Context) (string, error)
 	GOOS, GOARCH   string
@@ -88,12 +88,13 @@ type parsed struct {
 	public bool
 }
 
-// parse reads [owner/name] and the flags given, in any order.
+// parse reads [owner/name] and the flags given, in any order. A flag is
+// --name or --name=value, spelled exactly; anything else starting with "-" is
+// an error.
 func parse(args []string, allowed ...string) (parsed, error) {
 	var p parsed
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		name, val, hasVal := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		if !strings.HasPrefix(a, "-") {
 			if p.repo != "" {
 				return p, &usageError{"one repository at a time"}
@@ -101,7 +102,8 @@ func parse(args []string, allowed ...string) (parsed, error) {
 			p.repo = a
 			continue
 		}
-		if !slices.Contains(allowed, name) {
+		name, val, hasVal := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+		if !strings.HasPrefix(a, "--") || strings.HasPrefix(a, "---") || !slices.Contains(allowed, name) {
 			return p, &usageError{fmt.Sprintf("unknown flag %s", a)}
 		}
 		switch name {
@@ -112,14 +114,21 @@ func parse(args []string, allowed ...string) (parsed, error) {
 			p.public = true
 		case "env":
 			if !hasVal {
-				if i+1 >= len(args) {
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 					return p, &usageError{"--env needs a value, such as --env linux,macos"}
 				}
 				i++
 				val = args[i]
 			}
+			if strings.TrimSpace(val) == "" {
+				return p, &usageError{"--env needs a value, such as --env linux,macos"}
+			}
 			for _, e := range strings.Split(val, ",") {
-				if e = strings.TrimSpace(e); e != "" && !slices.Contains(p.envs, e) {
+				e = strings.TrimSpace(e)
+				if e == "" {
+					return p, &usageError{fmt.Sprintf("--env %q has an empty name", val)}
+				}
+				if !slices.Contains(p.envs, e) {
 					p.envs = append(p.envs, e)
 				}
 			}
@@ -167,6 +176,14 @@ func labels(env, goos, goarch string) string {
 	return fmt.Sprintf("burner-%s, or [self-hosted, %s, %s, burner-%s]", env, osName, arch, env)
 }
 
+// load reads both files: neither is acted on unless both can be used.
+func load(d Deps) (*config.Served, error) {
+	if _, err := config.LoadSettings(d.FS, d.ConfigDir); err != nil {
+		return nil, err
+	}
+	return config.LoadServed(d.FS, d.ConfigDir)
+}
+
 func add(ctx context.Context, args []string, d Deps) error {
 	p, err := parse(args, "env", "public")
 	if err != nil {
@@ -187,8 +204,9 @@ func add(ctx context.Context, args []string, d Deps) error {
 	if err != nil {
 		return err
 	}
-	// The config first: if it can't be read, nothing else is asked.
-	if _, err := config.Load(d.FS, d.ConfigPath); err != nil {
+	// The files first: if either can't be used, nothing else is asked.
+	served, err := load(d)
+	if err != nil {
 		return err
 	}
 	info, err := d.GitHub.Check(ctx, repo)
@@ -198,19 +216,33 @@ func add(ctx context.Context, args []string, d Deps) error {
 		}
 		return err
 	}
-	notes, err := policy.Admit(info, p.public)
+	if err := nameTaken(served, info); err != nil {
+		return err
+	}
+	optIn := p.public
+	if i := served.FindID("github", info.ID); i >= 0 {
+		optIn = optIn || served.Repos[i].Public // an opt-in, once given, stays
+	}
+	notes, err := policy.Admit(info, optIn)
 	if err != nil {
 		return err
 	}
 	var envs []string
-	var added bool
-	err = config.Update(d.FS, d.ConfigPath, func(c *config.Config) error {
-		i := c.Find("github", info.Repo)
-		if i < 0 {
-			c.Repos = append(c.Repos, config.Repo{Name: info.Repo.String(), Forge: "github"})
-			i, added = len(c.Repos)-1, true
+	var oldName string
+	added := false
+	err = config.UpdateServed(d.FS, d.ConfigDir, func(s *config.Served) error {
+		if err := nameTaken(s, info); err != nil {
+			return err
 		}
-		r := &c.Repos[i]
+		i := s.FindID("github", info.ID)
+		if i < 0 {
+			s.Repos = append(s.Repos, config.Repo{Name: info.Repo.String(), ID: info.ID, Forge: "github"})
+			i, added = len(s.Repos)-1, true
+		}
+		r := &s.Repos[i]
+		if r.Name != info.Repo.String() {
+			oldName = r.Name
+		}
 		r.Name = info.Repo.String() // as GitHub spells it now
 		for _, e := range p.envs {
 			if !slices.Contains(r.Envs, e) {
@@ -224,6 +256,10 @@ func add(ctx context.Context, args []string, d Deps) error {
 	})
 	if err != nil {
 		return err
+	}
+	if oldName != "" && !strings.EqualFold(oldName, info.Repo.String()) {
+		fmt.Fprintf(d.Stdout, "GitHub renamed %s to %s: it is the same repository (ID %d), now kept under its new name.\n",
+			oldName, info.Repo, info.ID)
 	}
 	verb := "Serving"
 	if !added {
@@ -240,6 +276,18 @@ func add(ctx context.Context, args []string, d Deps) error {
 	return nil
 }
 
+// nameTaken refuses a name served here for one repository that GitHub now gives
+// to another: the one served was renamed or deleted, and another took the name.
+func nameTaken(s *config.Served, info forge.RepoInfo) error {
+	i := s.FindName("github", info.Repo)
+	if i < 0 || s.Repos[i].ID == info.ID {
+		return nil
+	}
+	return fmt.Errorf("%s is served here as repository %d, but GitHub now gives that name to repository %d: the one "+
+		"served was renamed or deleted. Add the one served under its new name, or run 'burner remove %s' first to "+
+		"serve the new one", s.Repos[i].Name, s.Repos[i].ID, info.ID, s.Repos[i].Name)
+}
+
 func remove(ctx context.Context, args []string, d Deps) error {
 	p, err := parse(args)
 	if err != nil {
@@ -249,21 +297,43 @@ func remove(ctx context.Context, args []string, d Deps) error {
 	if err != nil {
 		return err
 	}
-	var name string
-	err = config.Update(d.FS, d.ConfigPath, func(c *config.Config) error {
-		i := c.Find("github", repo)
-		if i < 0 {
-			return fmt.Errorf("%s isn't served here (burner list shows what is)", repo)
+	if _, err := load(d); err != nil {
+		return err
+	}
+	// Match on the ID GitHub gives the name now. Where GitHub has no such repo,
+	// or can't be asked, the entry last seen under the name goes: removing serves
+	// less, never more.
+	info, cerr := d.GitHub.Check(ctx, repo)
+	var removed config.Repo
+	var how string
+	err = config.UpdateServed(d.FS, d.ConfigDir, func(s *config.Served) error {
+		i := -1
+		if cerr == nil {
+			i = s.FindID("github", info.ID)
 		}
-		name = c.Repos[i].Name
-		c.Repos = slices.Delete(c.Repos, i, i+1)
+		if i < 0 {
+			i = s.FindName("github", repo)
+			switch {
+			case i < 0:
+				return fmt.Errorf("%s isn't served here (burner list shows what is)", repo)
+			case cerr == nil:
+				how = fmt.Sprintf(" (the entry last seen under that name, repository %d; GitHub now gives the name to repository %d)",
+					s.Repos[i].ID, info.ID)
+			case errors.Is(cerr, forge.ErrNoRepo):
+				how = " (GitHub has no repository of that name now, or can't show it: the entry last seen under it)"
+			default:
+				how = " (GitHub couldn't be asked: the entry last seen under that name). " + cerr.Error()
+			}
+		}
+		removed = s.Repos[i]
+		s.Repos = slices.Delete(s.Repos, i, i+1)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(d.Stdout, "No longer serving %s here. A job under way finishes; the runners and instances burner "+
-		"made for it are removed by its service, from its ledger.\n", name)
+	fmt.Fprintf(d.Stdout, "No longer serving %s here%s. A job under way finishes; the runners and instances burner "+
+		"made for it are removed by its service, from its ledger.\n", removed.Name, how)
 	return nil
 }
 
@@ -271,19 +341,19 @@ func list(args []string, d Deps) error {
 	if len(args) > 0 {
 		return &usageError{"list takes no arguments"}
 	}
-	c, err := config.Load(d.FS, d.ConfigPath)
+	s, err := load(d)
 	if err != nil {
 		return err
 	}
-	if len(c.Repos) == 0 {
+	if len(s.Repos) == 0 {
 		fmt.Fprintln(d.Stdout, "No repository is served here. Add one with: burner add [owner/name]")
 		return nil
 	}
 	w := 0
-	for _, r := range c.Repos {
+	for _, r := range s.Repos {
 		w = max(w, len(r.Name))
 	}
-	for _, r := range c.Repos {
+	for _, r := range s.Repos {
 		extra := ""
 		if r.Public {
 			extra = "  (public allowed)"

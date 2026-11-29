@@ -68,3 +68,18 @@ func Admit(info forge.RepoInfo, publicOptIn bool) (notes []string, err error) {
 	}
 	return notes, nil
 }
+
+// AdmitServed decides on a repository already served here, before one of its
+// jobs: the name it is served under must still be the repository with the ID
+// stored at add. A name that now belongs to another repository (the one served
+// was renamed or deleted, and another took the name) is refused, whatever that
+// one's settings.
+func AdmitServed(info forge.RepoInfo, servedID int64, publicOptIn bool) ([]string, error) {
+	if info.ID != servedID {
+		return nil, &Refusal{Repo: info.Repo,
+			Reason: fmt.Sprintf("the name now belongs to another repository (ID %d, not %d, the one added)", info.ID, servedID),
+			Remedy: "If the repository served was renamed, add it under its new name; to serve the new one, remove the " +
+				"entry and add it again."}
+	}
+	return Admit(info, publicOptIn)
+}

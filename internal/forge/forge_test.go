@@ -10,6 +10,7 @@ func TestParseRepo(t *testing.T) {
 		"octo/demo":        {"octo", "demo"},
 		"Octo-Org/my.repo": {"Octo-Org", "my.repo"},
 		"a/b_c-d":          {"a", "b_c-d"},
+		"octo_acme/demo":   {"octo_acme", "demo"}, // an Enterprise Managed User
 	}
 	for s, want := range good {
 		if got, err := ParseRepo(s); err != nil || got != want {
@@ -17,7 +18,7 @@ func TestParseRepo(t *testing.T) {
 		}
 	}
 	for _, s := range []string{"", "octo", "octo/", "/demo", "octo/demo/x", "-octo/demo", "octo/..", "octo/de mo",
-		"oc_to/demo", "octo/demo\n"} {
+		"_octo/demo", "octo_/demo", "octo/demo\n"} {
 		if _, err := ParseRepo(s); err == nil {
 			t.Errorf("%q accepted", s)
 		}
