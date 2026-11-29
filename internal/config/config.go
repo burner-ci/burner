@@ -394,7 +394,14 @@ func UpdateServed(fsy fsys.FS, dir string, fn func(s *Served) error) error {
 	if _, err := parseServed(path, data); err != nil {
 		return fmt.Errorf("burner made a %s it can't read back (a bug): %w", ReposFile, err)
 	}
-	if target, err := filepath.EvalSymlinks(path); err == nil {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		target, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			// Writing here would replace the link with a file.
+			dest, _ := os.Readlink(path)
+			return fmt.Errorf("%s is a link to %s, which can't be reached (%v): create it, even empty, or remove the "+
+				"link. Nothing was written", path, dest, err)
+		}
 		path = target
 	}
 	return fsys.WriteFileAtomic(fsy, path, data)

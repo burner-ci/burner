@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/burner-ci/burner/internal/config"
@@ -36,8 +37,9 @@ const usage = `burner: self-hosted CI runners that are used once.
 
   burner add [owner/name] [--env linux,linux-vm,macos] [--public]
       serve a repository here (default: the checkout you're in, on linux)
-  burner remove [owner/name]
-      stop serving it (default: the checkout you're in)
+  burner remove [owner/name | --id N]
+      stop serving it (default: the checkout you're in; --id: the entry with that
+      repository ID, as burner list shows it, without asking GitHub)
   burner list
       the repositories served here, and their environments
   burner version
@@ -84,8 +86,10 @@ func (e *usageError) Error() string { return e.msg }
 
 type parsed struct {
 	repo   string
+	named  bool // a repository argument was given, even an empty one
 	envs   []string
 	public bool
+	id     int64
 }
 
 // parse reads [owner/name] and the flags given, in any order. A flag is
@@ -96,10 +100,13 @@ func parse(args []string, allowed ...string) (parsed, error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
-			if p.repo != "" {
+			if p.named {
 				return p, &usageError{"one repository at a time"}
 			}
-			p.repo = a
+			if a == "" {
+				return p, &usageError{"the repository named is empty"}
+			}
+			p.repo, p.named = a, true
 			continue
 		}
 		name, val, hasVal := strings.Cut(strings.TrimPrefix(a, "--"), "=")
@@ -112,6 +119,19 @@ func parse(args []string, allowed ...string) (parsed, error) {
 				return p, &usageError{"--public takes no value"}
 			}
 			p.public = true
+		case "id":
+			if !hasVal {
+				if i+1 >= len(args) {
+					return p, &usageError{"--id needs a repository ID, as burner list shows it"}
+				}
+				i++
+				val = args[i]
+			}
+			id, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || id <= 0 {
+				return p, &usageError{fmt.Sprintf("--id %q is not a repository ID", val)}
+			}
+			p.id = id
 		case "env":
 			if !hasVal {
 				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
@@ -284,46 +304,75 @@ func nameTaken(s *config.Served, info forge.RepoInfo) error {
 		return nil
 	}
 	return fmt.Errorf("%s is served here as repository %d, but GitHub now gives that name to repository %d: the one "+
-		"served was renamed or deleted. Add the one served under its new name, or run 'burner remove %s' first to "+
-		"serve the new one", s.Repos[i].Name, s.Repos[i].ID, info.ID, s.Repos[i].Name)
+		"served was renamed or deleted. If it was renamed, add it under its new name, which updates its entry; to drop "+
+		"the entry, run 'burner remove --id %d'", s.Repos[i].Name, s.Repos[i].ID, info.ID, s.Repos[i].ID)
 }
 
 func remove(ctx context.Context, args []string, d Deps) error {
-	p, err := parse(args)
+	p, err := parse(args, "id")
 	if err != nil {
 		return err
+	}
+	if p.id != 0 && p.named {
+		return &usageError{"name a repository or give --id, not both"}
+	}
+	if _, err := load(d); err != nil {
+		return err
+	}
+	tail := ". A job under way finishes; the runners and instances burner made for it are removed by its service, " +
+		"from its ledger."
+	if p.id != 0 {
+		var removed config.Repo
+		err := config.UpdateServed(d.FS, d.ConfigDir, func(s *config.Served) error {
+			i := s.FindID("github", p.id)
+			if i < 0 {
+				return fmt.Errorf("no repository with ID %d is served here (burner list shows the IDs)", p.id)
+			}
+			removed = s.Repos[i]
+			s.Repos = slices.Delete(s.Repos, i, i+1)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(d.Stdout, "No longer serving %s (repository %d) here%s\n", removed.Name, removed.ID, tail)
+		return nil
 	}
 	repo, err := repoArg(ctx, p.repo, d)
 	if err != nil {
 		return err
 	}
-	if _, err := load(d); err != nil {
-		return err
-	}
-	// Match on the ID GitHub gives the name now. Where GitHub has no such repo,
-	// or can't be asked, the entry last seen under the name goes: removing serves
-	// less, never more.
+	// The entry is the repository with the ID GitHub gives the name now. Only
+	// when GitHub has no repository of that name is the entry listed under it
+	// taken; when GitHub can't be asked, nothing is removed.
 	info, cerr := d.GitHub.Check(ctx, repo)
+	if cerr != nil && !errors.Is(cerr, forge.ErrNoRepo) {
+		return fmt.Errorf("%s: %w. Nothing was removed. Try again, or remove the entry by its ID, which doesn't ask "+
+			"GitHub: burner remove --id N (burner list shows the IDs)", repo, cerr)
+	}
 	var removed config.Repo
 	var how string
 	err = config.UpdateServed(d.FS, d.ConfigDir, func(s *config.Served) error {
-		i := -1
+		var i int
 		if cerr == nil {
 			i = s.FindID("github", info.ID)
-		}
-		if i < 0 {
-			i = s.FindName("github", repo)
-			switch {
-			case i < 0:
+			if i < 0 {
+				if j := s.FindName("github", repo); j >= 0 {
+					return fmt.Errorf("%s isn't served here: GitHub gives that name to repository %d. The entry listed "+
+						"as %s is repository %d, which GitHub calls by another name now, or no longer has: remove it with "+
+						"'burner remove --id %d'", repo, info.ID, s.Repos[j].Name, s.Repos[j].ID, s.Repos[j].ID)
+				}
 				return fmt.Errorf("%s isn't served here (burner list shows what is)", repo)
-			case cerr == nil:
-				how = fmt.Sprintf(" (the entry last seen under that name, repository %d; GitHub now gives the name to repository %d)",
-					s.Repos[i].ID, info.ID)
-			case errors.Is(cerr, forge.ErrNoRepo):
-				how = " (GitHub has no repository of that name now, or can't show it: the entry last seen under it)"
-			default:
-				how = " (GitHub couldn't be asked: the entry last seen under that name). " + cerr.Error()
 			}
+			if !strings.EqualFold(s.Repos[i].Name, info.Repo.String()) {
+				how = fmt.Sprintf(", listed as %s", s.Repos[i].Name)
+			}
+		} else {
+			i = s.FindName("github", repo)
+			if i < 0 {
+				return fmt.Errorf("%s isn't served here (burner list shows what is)", repo)
+			}
+			how = ", the entry listed under that name: GitHub has no repository of that name now"
 		}
 		removed = s.Repos[i]
 		s.Repos = slices.Delete(s.Repos, i, i+1)
@@ -332,8 +381,7 @@ func remove(ctx context.Context, args []string, d Deps) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(d.Stdout, "No longer serving %s here%s. A job under way finishes; the runners and instances burner "+
-		"made for it are removed by its service, from its ledger.\n", removed.Name, how)
+	fmt.Fprintf(d.Stdout, "No longer serving %s (repository %d%s) here%s\n", repo, removed.ID, how, tail)
 	return nil
 }
 
@@ -356,9 +404,9 @@ func list(args []string, d Deps) error {
 	for _, r := range s.Repos {
 		extra := ""
 		if r.Public {
-			extra = "  (public allowed)"
+			extra = ", public allowed"
 		}
-		fmt.Fprintf(d.Stdout, "%-*s  %s%s\n", w, r.Name, strings.Join(r.Envs, ", "), extra)
+		fmt.Fprintf(d.Stdout, "%-*s  %s  (id %d%s)\n", w, r.Name, strings.Join(r.Envs, ", "), r.ID, extra)
 	}
 	return nil
 }

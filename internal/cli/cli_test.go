@@ -16,14 +16,24 @@ import (
 
 // fakeChecker is GitHub: repositories by ID, and which ID each name leads to now.
 type fakeChecker struct {
-	repos map[int64]forge.RepoInfo
-	names map[string]int64 // lower-case owner/name -> ID
-	down  bool
-	calls int
+	repos   map[int64]forge.RepoInfo
+	names   map[string]int64 // lower-case owner/name -> ID
+	down    bool
+	err     error  // returned by the next Check
+	onCheck func() // runs during the next Check
+	calls   int
 }
 
 func (f *fakeChecker) Check(_ context.Context, r forge.Repo) (forge.RepoInfo, error) {
 	f.calls++
+	if h := f.onCheck; h != nil {
+		f.onCheck = nil
+		h()
+	}
+	if err := f.err; err != nil {
+		f.err = nil
+		return forge.RepoInfo{}, err
+	}
 	if f.down {
 		return forge.RepoInfo{}, errors.New("fake: GitHub can't be reached")
 	}
@@ -179,21 +189,41 @@ func TestRename(t *testing.T) {
 	}
 }
 
-// A name served here that GitHub now gives to another repository.
+// remove by the new name of a renamed repository, before any add updated it:
+// found by its ID.
+func TestRemoveByNewName(t *testing.T) {
+	e := newEnv(t)
+	e.must(0, "add", "octo/demo")
+	e.gh.rename(10, "octo/renamed")
+	out, _ := e.must(0, "remove", "octo/renamed")
+	if !strings.Contains(out, "repository 10, listed as Octo/Demo") {
+		t.Fatal(out)
+	}
+	if s := e.served(); len(s.Repos) != 0 {
+		t.Fatalf("%+v", s.Repos)
+	}
+}
+
+// A name served here that GitHub now gives to another repository: nothing is
+// taken by the name; the entry is named by its ID.
 func TestNameNowAnotherRepository(t *testing.T) {
 	e := newEnv(t)
 	e.must(0, "add", "octo/demo")
 	delete(e.gh.names, "octo/demo")
 	e.gh.put(99, "octo/demo", private) // the old one deleted, a new one with its name
 	_, errOut := e.must(1, "add", "octo/demo", "--env", "macos")
-	if !strings.Contains(errOut, "repository 10") || !strings.Contains(errOut, "repository 99") {
+	if !strings.Contains(errOut, "repository 10") || !strings.Contains(errOut, "repository 99") || !strings.Contains(errOut, "--id 10") {
 		t.Fatal(errOut)
 	}
-	if s := e.served(); s.Repos[0].ID != 10 || len(s.Repos[0].Envs) != 1 {
+	_, errOut = e.must(1, "remove", "octo/demo")
+	if !strings.Contains(errOut, "--id 10") {
+		t.Fatal(errOut)
+	}
+	if s := e.served(); len(s.Repos) != 1 || s.Repos[0].ID != 10 || len(s.Repos[0].Envs) != 1 {
 		t.Fatalf("changed: %+v", s.Repos)
 	}
-	out, _ := e.must(0, "remove", "octo/demo")
-	if !strings.Contains(out, "repository 10") {
+	out, _ := e.must(0, "remove", "--id", "10")
+	if !strings.Contains(out, "Octo/Demo (repository 10)") {
 		t.Fatal(out)
 	}
 	e.must(0, "add", "octo/demo")
@@ -202,8 +232,33 @@ func TestNameNowAnotherRepository(t *testing.T) {
 	}
 }
 
-// remove when GitHub has no such repo any more, or can't be asked: by the name
-// last seen. Removing serves less, never more.
+// Two entries, one repo deleted and the other renamed into its name: the
+// remedy given leads to the dead entry, and the live one keeps its settings.
+func TestRenamedIntoADeletedOnesName(t *testing.T) {
+	e := newEnv(t)
+	e.gh.put(1, "o/a", private)
+	e.gh.put(2, "o/b", private)
+	e.must(0, "add", "o/a", "--env", "linux,macos")
+	e.must(0, "add", "o/b")
+	delete(e.gh.repos, 2)
+	delete(e.gh.names, "o/b")
+	e.gh.rename(1, "o/b")
+	_, errOut := e.must(1, "add", "o/b")
+	if !strings.Contains(errOut, "burner remove --id 2") {
+		t.Fatal(errOut)
+	}
+	e.must(0, "remove", "--id", "2")
+	out, _ := e.must(0, "add", "o/b")
+	if !strings.Contains(out, "renamed o/a to o/b") {
+		t.Fatal(out)
+	}
+	if s := e.served(); len(s.Repos) != 1 || s.Repos[0].ID != 1 || len(s.Repos[0].Envs) != 2 {
+		t.Fatalf("%+v", s.Repos)
+	}
+}
+
+// remove when GitHub has no repo of that name: the entry listed under it.
+// When GitHub can't be asked, or the asking is cancelled: nothing.
 func TestRemoveWithoutGitHub(t *testing.T) {
 	e := newEnv(t)
 	e.must(0, "add", "octo/demo")
@@ -214,14 +269,40 @@ func TestRemoveWithoutGitHub(t *testing.T) {
 		t.Fatal(out)
 	}
 	e.gh.down = true
-	out, _ = e.must(0, "remove", "octo/open")
-	if !strings.Contains(out, "couldn't be asked") {
-		t.Fatal(out)
+	if _, errOut := e.must(1, "remove", "octo/open"); !strings.Contains(errOut, "Nothing was removed") {
+		t.Fatal(errOut)
 	}
+	e.gh.down = false
+	e.gh.err = context.Canceled // Ctrl-C while asking
+	e.must(1, "remove", "octo/open")
+	if s := e.served(); len(s.Repos) != 1 {
+		t.Fatalf("removed without an answer: %+v", s.Repos)
+	}
+	e.gh.down = true
+	e.must(0, "remove", "--id", "20") // by ID, GitHub not asked
 	if s := e.served(); len(s.Repos) != 0 {
 		t.Fatalf("%+v", s.Repos)
 	}
-	e.must(1, "remove", "octo/open")
+	e.must(1, "remove", "--id", "20")
+}
+
+// Another add, in another shell, writes a conflicting entry while this one asks
+// GitHub: the check under the lock refuses, and nothing is written.
+func TestNameTakenWhileAsking(t *testing.T) {
+	e := newEnv(t)
+	e.gh.onCheck = func() {
+		config.UpdateServed(fsys.OS{}, e.dir, func(s *config.Served) error {
+			s.Repos = append(s.Repos, config.Repo{Name: "Octo/Demo", ID: 77, Forge: "github", Envs: []string{"linux"}})
+			return nil
+		})
+	}
+	_, errOut := e.must(1, "add", "octo/demo")
+	if !strings.Contains(errOut, "repository 77") {
+		t.Fatal(errOut)
+	}
+	if s := e.served(); len(s.Repos) != 1 || s.Repos[0].ID != 77 {
+		t.Fatalf("%+v", s.Repos)
+	}
 }
 
 func TestAddRefusals(t *testing.T) {
@@ -246,6 +327,13 @@ func TestAddRefusals(t *testing.T) {
 		{[]string{"add", "a/b", "c/d"}, 2, "one repository"},
 		{[]string{"add", "not-a-repo"}, 1, "owner/name"},
 		{[]string{"remove", "--env", "linux"}, 2, "unknown flag"},
+		{[]string{"add", ""}, 2, "empty"},
+		{[]string{"remove", ""}, 2, "empty"},
+		{[]string{"remove", "--id", "x"}, 2, "not a repository ID"},
+		{[]string{"remove", "--id", "0"}, 2, "not a repository ID"},
+		{[]string{"remove", "--id"}, 2, "needs a repository ID"},
+		{[]string{"remove", "--id", "5", "octo/demo"}, 2, "not both"},
+		{[]string{"add", "--id", "5"}, 2, "unknown flag"},
 	} {
 		code, _, errOut := e.run(c.args...)
 		if code != c.code || !strings.Contains(errOut, c.text) {
@@ -310,13 +398,13 @@ func TestListAndRemove(t *testing.T) {
 	e.must(0, "add", "octo/demo", "--env", "linux,macos")
 	e.must(0, "add", "octo/open", "--public")
 	out, _ := e.must(0, "list")
-	if !strings.Contains(out, "Octo/Demo  linux, macos") || !strings.Contains(out, "octo/open  linux  (public allowed)") {
+	if !strings.Contains(out, "Octo/Demo  linux, macos  (id 10)") || !strings.Contains(out, "octo/open  linux  (id 20, public allowed)") {
 		t.Fatalf("list:\n%s", out)
 	}
 	if _, errOut := e.must(1, "remove", "octo/nope"); !strings.Contains(errOut, "isn't served") {
 		t.Fatal(errOut)
 	}
-	if out, _ := e.must(0, "remove"); !strings.Contains(out, "Octo/Demo") { // from the checkout
+	if out, _ := e.must(0, "remove"); !strings.Contains(out, "octo/demo (repository 10") { // from the checkout
 		t.Fatal(out)
 	}
 	if s := e.served(); len(s.Repos) != 1 || s.Repos[0].Name != "octo/open" {

@@ -237,3 +237,22 @@ func TestDefaultDir(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+// A link whose target doesn't exist yet is refused, not replaced by a file.
+func TestServedDanglingSymlink(t *testing.T) {
+	dir := tmp(t)
+	os.MkdirAll(dir, 0o700)
+	target := filepath.Join(t.TempDir(), "not-yet", "repos.toml")
+	link := filepath.Join(dir, ReposFile)
+	os.Symlink(target, link)
+	err := UpdateServed(fsys.OS{}, dir, func(s *Served) error {
+		s.Repos = append(s.Repos, Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux"}})
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "can't be reached") {
+		t.Fatalf("%v", err)
+	}
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the link was replaced")
+	}
+}

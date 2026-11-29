@@ -246,3 +246,25 @@ func TestGHEnv(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// Another scheme on the same host and port is another host for the token.
+func TestTokenNotSentOverAnotherScheme(t *testing.T) {
+	var plainSeen []string
+	var tlsURL string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil {
+			plainSeen = append(plainSeen, r.Header.Get("Authorization"))
+			return
+		}
+		http.Redirect(w, r, "http://"+strings.TrimPrefix(tlsURL, "https://")+r.URL.Path, http.StatusFound)
+	}))
+	defer srv.Close()
+	tlsURL = srv.URL
+	c := &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "tok_0123456789abcdefghij", nil }}
+	if _, err := c.Check(context.Background(), demo); !errors.Is(err, ErrOtherHost) {
+		t.Fatalf("https to http: %v", err)
+	}
+	if len(plainSeen) != 0 {
+		t.Fatal("the token went over plain HTTP")
+	}
+}
