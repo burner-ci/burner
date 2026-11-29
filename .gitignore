@@ -1,0 +1,5 @@
+/burner
+/dist/
+*.test
+*.out
+coverage.*
