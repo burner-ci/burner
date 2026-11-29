@@ -170,7 +170,8 @@ type Forge interface {
 	// once, running ones included, not its free room. GitHub assigns while its
 	// count of the queue's assigned jobs is below it (seen on 2026-11-29: two
 	// jobs queued, two assigned at capacity 2, one at capacity 1). For a queue
-	// in a pool, it is the queue's own attempts plus the pool's free places.
+	// in a pool, it is the queue's attempts that are starting or running (not
+	// ones that only owe cleanup) plus the pool's free places.
 	Watch(ctx context.Context, r Repo, q Queue, owner string, capacity func() int, events chan<- Event) error
 	NewRunner(ctx context.Context, r Repo, queueID int, name string) (OneJobRunner, error)
 	Runners(ctx context.Context, r Repo) ([]RunnerInfo, error)

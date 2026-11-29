@@ -283,21 +283,27 @@ func TestRunnersWithoutTheList(t *testing.T) {
 }
 
 // A path is an absolute path of the API: one that would make another host is
-// refused before the token is attached.
+// refused before anything is sent. The base is GitHub's own, with no port: a
+// port would make some of these fail to parse whatever the check does.
 func TestPathStaysOnTheAPI(t *testing.T) {
-	var asked int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked++ }))
-	defer srv.Close()
-	c := &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { return pat, nil }}
-	for _, p := range []string{"@evil.example/x", "//evil.example/x", "x", ".evil.example/x"} {
+	var sent []string
+	c := &Client{Base: API, HTTP: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		sent = append(sent, r.URL.String())
+		return nil, errors.New("no request may leave")
+	})}, Token: func(context.Context) (string, error) { return pat, nil }}
+	for _, p := range []string{"@evil.example/x", "//evil.example/x", "x", ".evil.example/x", ":8443/x", ""} {
 		var v any
 		if err := c.get(context.Background(), p, &v); err == nil {
-			t.Errorf("%q asked", p)
+			t.Errorf("%q: no error", p)
 		}
 	}
-	if asked != 0 {
-		t.Fatalf("asked %d times", asked)
+	if len(sent) != 0 {
+		t.Fatalf("sent: %v", sent)
 	}
 }
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 var _ forge.Forge = (*Forge)(nil)

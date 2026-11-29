@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -175,10 +177,19 @@ func (f *Forge) DeleteQueue(ctx context.Context, r forge.Repo, id int) error {
 	if err != nil {
 		return err
 	}
-	if err := sc.DeleteRunnerScaleSet(ctx, id); err != nil && !errors.Is(err, scaleset.NotFoundError) {
-		return err
+	err = sc.DeleteRunnerScaleSet(ctx, id)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if errors.Is(err, scaleset.NotFoundError) {
+		// Gone, or a 404 of something else (the registration token of a repo
+		// the credential no longer sees): asked by ID, a deleted scale set
+		// answers 200 with nothing.
+		if _, gerr := sc.GetRunnerScaleSetByID(ctx, id); gerr != nil && errors.Is(gerr, io.EOF) {
+			return nil
+		}
+	}
+	return err
 }
 
 // NewRunner asks GitHub for a one-job runner on a scale set.
@@ -291,7 +302,16 @@ func (x runnersOf) RemoveRunner(ctx context.Context, repo string, id int64) erro
 // total, running jobs included (forge.Forge). A scale set that is gone ends
 // Watch with forge.ErrNoQueue. Once Watch has returned it sends nothing more.
 func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner string, capacity func() int, events chan<- forge.Event) error {
+	// Once Watch returns, nothing more is sent: a send holds sendMu, and
+	// Watch takes it and marks itself stopped before it returns.
+	var sendMu sync.Mutex
+	stopped := false
 	send := func(e forge.Event) bool {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if stopped || ctx.Err() != nil {
+			return false
+		}
 		select {
 		case events <- e:
 			return true
@@ -299,11 +319,20 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 			return false
 		}
 	}
+	defer func() {
+		sendMu.Lock()
+		stopped = true
+		sendMu.Unlock()
+	}()
+	backoff := f.Backoff
+	if backoff == 0 {
+		backoff = 15 * time.Second
+	}
 	wait := func() bool {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(f.Backoff):
+		case <-time.After(backoff):
 			return true
 		}
 	}
@@ -323,7 +352,10 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 		if err != nil {
 			kind := forge.EventDisconnected
 			switch {
-			case errors.Is(err, scaleset.NotFoundError):
+			case errors.Is(err, scaleset.NotFoundError) && queueGone(ctx, sc, q):
+				// A 404 can be the repo's registration token too (the
+				// credential no longer sees it): gone only when GitHub says
+				// the scale set is.
 				return fmt.Errorf("%s: scale set %d: %w", r, q.ID, forge.ErrNoQueue)
 			case errors.Is(err, scaleset.ConflictError):
 				kind = forge.EventSessionHeld
@@ -333,7 +365,7 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 			}
 			continue
 		}
-		l, err := listener.New(sess, listener.Config{ScaleSetID: q.ID, MaxRunners: max(0, capacity()), Logger: f.Logger})
+		l, err := listener.New(poller{sess, capacity}, listener.Config{ScaleSetID: q.ID, MaxRunners: max(0, capacity()), Logger: f.Logger})
 		if err != nil {
 			sess.Close(context.WithoutCancel(ctx))
 			return err
@@ -374,6 +406,17 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 	return ctx.Err()
 }
 
+// poller asks capacity at the moment of each poll: the listener would tell
+// the value it stored before acknowledging the last message.
+type poller struct {
+	*scaleset.MessageSessionClient
+	capacity func() int
+}
+
+func (p poller) GetMessage(ctx context.Context, lastMessageID, _ int) (*scaleset.RunnerScaleSetMessage, error) {
+	return p.MessageSessionClient.GetMessage(ctx, lastMessageID, max(0, p.capacity()))
+}
+
 type scaler struct {
 	sess     *scaleset.MessageSessionClient
 	l        *listener.Listener
@@ -387,6 +430,32 @@ type scaler struct {
 
 var errQueueGone = errors.New("the scale set is gone")
 
+// queueGone says whether GitHub no longer has the scale set, only when it says
+// so: by name (one renamed answers nil there, one deleted too) and then by ID
+// (a deleted one answers 200 with an empty body; a renamed one answers
+// itself). Any failure to ask is "not known to be gone". Each question is
+// bounded: a check doesn't hold the message's events for long.
+func queueGone(ctx context.Context, sc *scaleset.Client, q forge.Queue) bool {
+	ask, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ss, err := sc.GetRunnerScaleSet(ask, 1, q.Name)
+	if err != nil {
+		return false
+	}
+	if ss != nil && ss.ID == q.ID {
+		return false
+	}
+	byID, err := sc.GetRunnerScaleSetByID(ask, q.ID)
+	switch {
+	case err != nil:
+		return errors.Is(err, io.EOF)
+	case byID == nil:
+		return true
+	default:
+		return byID.ID != q.ID
+	}
+}
+
 func stats(s *scaleset.RunnerScaleSetStatistic) forge.Stats {
 	return forge.Stats{Available: s.TotalAvailableJobs, Acquired: s.TotalAcquiredJobs, Assigned: s.TotalAssignedJobs,
 		Running: s.TotalRunningJobs, Registered: s.TotalRegisteredRunners, Busy: s.TotalBusyRunners, Idle: s.TotalIdleRunners}
@@ -395,25 +464,15 @@ func stats(s *scaleset.RunnerScaleSetStatistic) forge.Stats {
 var errStopped = errors.New("stopped")
 
 func (s *scaler) Scale(ctx context.Context, m *scaleset.RunnerScaleSetMessage) error {
-	s.l.SetMaxRunners(max(0, s.capacity()))
 	if time.Since(s.last) >= s.every {
-		// By name: asked by its ID, a deleted scale set answers 200 with
-		// nothing. A failed lookup says nothing either way.
-		ss, err := s.sc.GetRunnerScaleSet(ctx, 1, s.q.Name)
-		switch {
-		case err != nil:
-		case ss == nil || ss.ID != s.q.ID:
+		s.last = time.Now() // a failed check is tried again at the next turn, not at every message
+		if queueGone(ctx, s.sc, s.q) {
 			return errQueueGone
-		default:
-			s.last = time.Now()
 		}
 	}
 	if m == nil {
 		return nil
 	}
-	// Asked again once the message's events are told: the next poll tells
-	// GitHub what they changed.
-	defer func() { s.l.SetMaxRunners(max(0, s.capacity())) }()
 	ok := true
 	if len(m.JobAvailableMessages) > 0 {
 		ids := make([]int64, 0, len(m.JobAvailableMessages))

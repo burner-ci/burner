@@ -63,6 +63,7 @@ type queue struct {
 type session struct {
 	owner string
 	dead  time.Time // zero: alive; else when it stopped being listened to
+	down  bool      // it died of GitHub not answering, not of its listener
 	kill  chan struct{}
 }
 
@@ -126,7 +127,7 @@ func (f *Fake) SetDown(down bool) {
 	if down {
 		for _, q := range f.queues {
 			if q.session != nil && q.session.dead.IsZero() {
-				q.session.dead = f.Now()
+				q.session.dead, q.session.down = f.Now(), true
 				close(q.session.kill)
 			}
 		}
@@ -234,7 +235,15 @@ func (f *Fake) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner str
 			f.assign()
 			// The counts of a new session come first, then what the last one
 			// didn't deliver.
-			qq.pending = append([]forge.Event{{Kind: forge.EventStats, Stats: f.stats(q.ID), Fresh: true}}, qq.pending...)
+			// Counts left undelivered are stale: GitHub's come with the
+			// session's answer, never queued.
+			kept := []forge.Event{{Kind: forge.EventStats, Stats: f.stats(q.ID), Fresh: true}}
+			for _, e := range qq.pending {
+				if e.Kind != forge.EventStats {
+					kept = append(kept, e)
+				}
+			}
+			qq.pending = kept
 		}
 		f.mu.Unlock()
 		if s != nil {
@@ -245,7 +254,7 @@ func (f *Fake) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner str
 			if !dead && qq.session == s {
 				qq.session = nil // closed, as a listener that stops cleanly closes it
 			}
-			down := f.down
+			down := s.down
 			f.mu.Unlock()
 			switch {
 			case ctx.Err() != nil:
@@ -366,12 +375,7 @@ func (f *Fake) assigned(queueID int) int {
 // scale set.
 func (f *Fake) assign() {
 	now := f.Now()
-	for _, j := range f.jobs {
-		if j.State == Waiting && j.QueueID != 0 && !now.Before(j.assignedAt.Add(f.Reassign)) {
-			f.emit(j.QueueID, forge.Event{Kind: forge.EventJobEnded, JobID: j.Assignment, Result: "canceled"})
-			j.QueueID, j.Assignment = 0, ""
-		}
-	}
+	f.expire()
 	for _, j := range f.jobs {
 		if j.State != Waiting || j.QueueID != 0 {
 			continue
@@ -392,6 +396,18 @@ func (f *Fake) assign() {
 		}
 	}
 	f.take()
+}
+
+// expire withdraws the assignments no runner took in time, on GitHub's side,
+// listener or not.
+func (f *Fake) expire() {
+	now := f.Now()
+	for _, j := range f.jobs {
+		if j.State == Waiting && j.QueueID != 0 && !now.Before(j.assignedAt.Add(f.Reassign)) {
+			f.emit(j.QueueID, forge.Event{Kind: forge.EventJobEnded, JobID: j.Assignment, Result: "canceled"})
+			j.QueueID, j.Assignment = 0, ""
+		}
+	}
 }
 
 // take: an idle online runner of a scale set takes any of its assigned jobs.
@@ -474,16 +490,17 @@ func (f *Fake) AddJob(r forge.Repo, labels ...string) Job {
 	return *j
 }
 
-// Online is a runner starting: it listens, and takes a job of its scale set at
-// once if there is one.
-func (f *Fake) Online(name string) {
+// Online is a runner of repo r starting: it listens, and takes a job of its
+// scale set at once if there is one (an assignment still standing).
+func (f *Fake) Online(r forge.Repo, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, x := range f.runners {
-		if x.name == name {
+		if x.repo == key(r) && strings.EqualFold(x.name, name) {
 			x.online = true
 		}
 	}
+	f.expire()
 	f.take()
 }
 

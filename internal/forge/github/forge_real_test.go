@@ -323,7 +323,7 @@ func call(t *testing.T, f *Forge, method, path string, body any, v any) {
 
 // dispatch starts the jobs workflow with n jobs on label, and returns its run's
 // ID; the run is cancelled when the test ends.
-func dispatch(t *testing.T, f *Forge, r forge.Repo, workflow, label string, n int) int64 {
+func dispatch(t *testing.T, f *Forge, r forge.Repo, workflow, label string, n int, extra ...string) int64 {
 	t.Helper()
 	var info struct {
 		DefaultBranch string `json:"default_branch"`
@@ -334,8 +334,12 @@ func dispatch(t *testing.T, f *Forge, r forge.Repo, workflow, label string, n in
 		list[i] = i + 1
 	}
 	ns, _ := json.Marshal(list)
+	inputs := map[string]string{"label": label, "n": string(ns)}
+	for i := 0; i+1 < len(extra); i += 2 {
+		inputs[extra[i]] = extra[i+1]
+	}
 	call(t, f, "POST", "/repos/"+r.String()+"/actions/workflows/"+workflow+"/dispatches",
-		map[string]any{"ref": info.DefaultBranch, "inputs": map[string]string{"label": label, "n": string(ns)}}, nil)
+		map[string]any{"ref": info.DefaultBranch, "inputs": inputs}, nil)
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		var runs struct {
@@ -360,6 +364,7 @@ func dispatch(t *testing.T, f *Forge, r forge.Repo, workflow, label string, n in
 
 // cancelRun cancels a run and waits until it has ended.
 func cancelRun(t *testing.T, f *Forge, r forge.Repo, id int64) {
+	t.Helper()
 	var run struct {
 		Status string `json:"status"`
 	}
@@ -560,4 +565,81 @@ func TestRealForgeAssignedNoRunner(t *testing.T) {
 	}
 	jobs := runJobs(t, f, r, run)
 	t.Logf("after %d minutes, job %+v", minutes, jobs)
+}
+
+// runnerImage is GitHub's runner image 2.338.2, by the digest ghcr.io gives.
+const runnerImage = "ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300"
+
+// startRunner runs a one-job runner in a throwaway container (BURNER_TEST_DOCKER
+// set), removed by its exact name when the test ends. The secret goes in the
+// docker command's environment, not its arguments.
+func startRunner(t *testing.T, one forge.OneJobRunner) {
+	t.Helper()
+	if os.Getenv("BURNER_TEST_DOCKER") == "" {
+		t.Skip("set BURNER_TEST_DOCKER=1 to run a runner in a throwaway container")
+	}
+	name := one.Name + "-container"
+	t.Cleanup(func() { exec.Command("docker", "rm", "--force", name).Run() })
+	cmd := exec.Command("docker", "run", "--detach", "--name", name, "--label", "io.burner.test=1",
+		"--env", "ACTIONS_RUNNER_INPUT_JITCONFIG", runnerImage, "/home/runner/run.sh")
+	cmd.Env = append(os.Environ(), "ACTIONS_RUNNER_INPUT_JITCONFIG="+one.Secret)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+// A running job counts in the capacity: at capacity 1, with one job running on
+// a runner, a second queued job isn't assigned.
+func TestRealForgeRunningJobCounts(t *testing.T) {
+	r := testRepo(t)
+	wf := testWorkflow(t)
+	if os.Getenv("BURNER_TEST_DOCKER") == "" {
+		t.Skip("set BURNER_TEST_DOCKER=1 to run a runner in a throwaway container")
+	}
+	f := NewForge()
+	f.Backoff = 2 * time.Second
+	q := testQueue(t, f, r)
+	w := watchQueue(t, f, r, q, func() int { return 1 })
+	run := dispatch(t, f, r, wf, q.Name, 2, "sleep", "180")
+	start := time.Now()
+	for {
+		if _, _, a := w.get(); len(a) >= 1 {
+			break
+		}
+		if time.Since(start) > 2*time.Minute {
+			t.Fatal("never assigned")
+		}
+		time.Sleep(2 * time.Second)
+	}
+	one, err := f.NewRunner(context.Background(), r, q.ID, q.Name+"-r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRunner(t, one)
+	var running time.Time
+	for running.IsZero() {
+		for _, j := range runJobs(t, f, r, run) {
+			if j.Status == "in_progress" {
+				running = time.Now()
+			}
+		}
+		if time.Since(start) > 4*time.Minute {
+			t.Fatal("the job never ran")
+		}
+		time.Sleep(3 * time.Second)
+	}
+	t.Logf("a job runs after %s", time.Since(start).Round(time.Second))
+	// Two long polls and more, the first job running all along.
+	for time.Since(running) < 110*time.Second {
+		time.Sleep(5 * time.Second)
+	}
+	last, most, assigned := w.get()
+	t.Logf("after %s running: %d assigned, most at once %d, counts %+v; jobs %+v",
+		time.Since(running).Round(time.Second), len(assigned), most, last, runJobs(t, f, r, run))
+	if len(assigned) != 1 {
+		t.Errorf("a second job assigned at capacity 1 with one running: %v", assigned)
+	}
+	// Ended while its runner is still there to end the job: a runner removed
+	// first leaves the run in progress for minutes.
+	cancelRun(t, f, r, run)
 }

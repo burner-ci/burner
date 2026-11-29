@@ -39,8 +39,11 @@ type standIn struct {
 	ignoreNoUpdate bool
 	hangAck        chan struct{} // set: every ack waits for it
 	ackWaits       int
-	assignedPoll   int    // the index in capacities of the poll that told a job assigned, plus one
-	jitName        string // set: the name GitHub answers for a JIT runner
+	lookupFails    bool          // a lookup by name answers 500
+	repoHidden     bool          // the credential no longer sees the repo: its registration token is 404
+	hangLookup     chan struct{} // set: a lookup of a scale set by name waits for it
+	assignedPoll   int           // the index in capacities of the poll that told a job assigned, plus one
+	jitName        string        // set: the name GitHub answers for a JIT runner
 	webHits        int
 }
 
@@ -72,6 +75,14 @@ func newStandIn(t *testing.T) *standIn {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v3/repos/octo/demo/actions/runners/registration-token":
+			s.mu.Lock()
+			hide := s.repoHidden
+			s.mu.Unlock()
+			if hide {
+				w.WriteHeader(404)
+				fmt.Fprint(w, `{"message":"Not Found"}`)
+				return
+			}
 			if r.Header.Get("Authorization") != "Bearer "+pat {
 				w.WriteHeader(401)
 				return
@@ -138,6 +149,14 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 	path := strings.Join(parts, "/")
 	switch {
 	case path == base && r.Method == http.MethodGet:
+		if h := s.hangLookup; h != nil && len(s.sets) > 0 {
+			s.mu.Unlock()
+			select {
+			case <-h:
+			case <-r.Context().Done():
+			}
+			s.mu.Lock()
+		}
 		name := r.URL.Query().Get("name")
 		var out []*ssState
 		for _, ss := range s.sets {
@@ -146,6 +165,8 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		json.NewEncoder(w).Encode(map[string]any{"count": len(out), "value": out})
+	case path == base && r.Method == http.MethodGet && s.lookupFails:
+		w.WriteHeader(500)
 	case path == base && r.Method == http.MethodPost:
 		ss := &ssState{}
 		json.Unmarshal(body, ss)
@@ -160,9 +181,14 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.Atoi(parts[3])
 		ss, ok := s.sets[id]
 		switch {
+		case !ok && r.Method == http.MethodGet:
+			// As GitHub: a deleted scale set, asked by ID, is 200 and nothing.
+			w.Header().Del("Content-Type")
 		case !ok:
 			w.WriteHeader(404)
 			fmt.Fprint(w, `{"message":"no such scale set"}`)
+		case r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(ss)
 		case r.Method == http.MethodPatch:
 			upd := &ssState{}
 			json.Unmarshal(body, upd)
@@ -461,11 +487,12 @@ func TestWatchQueueGone(t *testing.T) {
 }
 
 // A stopped Watch returns within its grace even when an acknowledgement
-// hangs, and sends nothing after.
+// hangs; the request budget then ends the acknowledgement, and the session is
+// closed.
 func TestWatchStopsWhenAnAckHangs(t *testing.T) {
 	s := newStandIn(t)
 	f := s.forge()
-	f.StopGrace = 100 * time.Millisecond
+	f.StopGrace, f.RequestBudget = 100*time.Millisecond, 2*time.Second
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	s.hangAck = release
@@ -483,11 +510,87 @@ func TestWatchStopsWhenAnAckHangs(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	start := time.Now()
 	stop()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Watch waits for the hung acknowledgement")
+	<-done
+	if d := time.Since(start); d > 600*time.Millisecond {
+		t.Fatalf("Watch took %s to stop, its grace being 100ms", d)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, _, _, closed := s.snapshot(); closed == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the session was never closed: the hung acknowledgement wasn't ended by the budget")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Once Watch has returned, nothing more comes out of it, even from a
+// listener still finishing after the grace.
+func TestNothingSentAfterWatchReturns(t *testing.T) {
+	s := newStandIn(t)
+	f := s.forge()
+	f.StopGrace, f.QueueCheck = 50*time.Millisecond, time.Nanosecond
+	q, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	ev := make(chan forge.Event, 100)
+	stop, done := startWatch(t, f, q, func() int { return 1 }, ev)
+	nextKind(t, ev, forge.EventStats)
+	release := make(chan struct{})
+	s.mu.Lock()
+	s.hangLookup = release // the next message's queue check hangs, in Scale
+	s.mu.Unlock()
+	s.addJob(q.ID, "burner-linux")
+	time.Sleep(100 * time.Millisecond)
+	stop()
+	<-done
+	for len(ev) > 0 {
+		<-ev
+	}
+	close(release) // the listener goes on: its events must go nowhere
+	time.Sleep(200 * time.Millisecond)
+	if n := len(ev); n != 0 {
+		t.Fatalf("%d events after Watch returned", n)
+	}
+}
+
+// A capacity that changes while an acknowledgement is under way is what the
+// next poll tells.
+func TestCapacityToldAtThePoll(t *testing.T) {
+	s := newStandIn(t)
+	f := s.forge()
+	var capacity atomic.Int64
+	capacity.Store(1)
+	release := make(chan struct{})
+	s.hangAck = release
+	q, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	ev := make(chan forge.Event, 100)
+	startWatch(t, f, q, func() int { return int(capacity.Load()) }, ev)
+	nextKind(t, ev, forge.EventStats)
+	s.addJob(q.ID, "burner-linux")
+	for {
+		s.mu.Lock()
+		n, polls := s.ackWaits, len(s.capacities)
+		s.mu.Unlock()
+		if n > 0 {
+			capacity.Store(0) // the pool's last place went elsewhere, meanwhile
+			close(release)
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				caps, _, _, _ := s.snapshot()
+				if len(caps) > polls {
+					if caps[polls] != 0 {
+						t.Fatalf("the poll after the ack told %d: %v", caps[polls], caps)
+					}
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatal("no poll after the ack")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -538,4 +641,118 @@ func TestRefusedRedirectNotRetried(t *testing.T) {
 		t.Fatalf("took %s: retried", d)
 	}
 	_ = seen
+}
+
+// A 404 that isn't the scale set's (the repo's registration token, when the
+// credential stops seeing the repo) is an outage, not a deleted scale set:
+// Watch goes on, and DeleteQueue doesn't report a delete it didn't make.
+func TestOther404IsNotQueueGone(t *testing.T) {
+	s := newStandIn(t)
+	f := s.forge()
+	q, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	s.mu.Lock()
+	s.repoHidden = true
+	s.mu.Unlock()
+	ev := make(chan forge.Event, 100)
+	_, done := startWatch(t, f, q, func() int { return 1 }, ev)
+	nextKind(t, ev, forge.EventDisconnected)
+	select {
+	case err := <-done:
+		t.Fatalf("Watch ended: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := f.DeleteQueue(context.Background(), demo, q.ID); err == nil {
+		t.Fatal("a delete that didn't happen reported done")
+	}
+}
+
+// A scale set renamed (its ID lives on) isn't gone; nor is one whose lookup
+// fails.
+func TestRenamedOrUnknownIsNotGone(t *testing.T) {
+	s := newStandIn(t)
+	f := s.forge()
+	f.QueueCheck = time.Nanosecond
+	q, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	ev := make(chan forge.Event, 100)
+	_, done := startWatch(t, f, q, func() int { return 2 }, ev)
+	nextKind(t, ev, forge.EventStats)
+	s.mu.Lock()
+	s.sets[q.ID].Name = "renamed-by-hand"
+	s.mu.Unlock()
+	s.addJob(q.ID, "burner-linux")
+	nextKind(t, ev, forge.EventJobAssigned)
+	s.mu.Lock()
+	s.sets[q.ID].Name = q.Name
+	s.lookupFails = true
+	s.mu.Unlock()
+	s.addJob(q.ID, "burner-linux")
+	nextKind(t, ev, forge.EventJobAssigned)
+	select {
+	case err := <-done:
+		t.Fatalf("Watch ended: %v", err)
+	default:
+	}
+}
+
+// A scale set deleted and made again under its name is another scale set:
+// the Watch of the first ends with forge.ErrNoQueue.
+func TestRemadeUnderItsNameIsGone(t *testing.T) {
+	s := newStandIn(t)
+	f := s.forge()
+	f.QueueCheck = 20 * time.Millisecond
+	q, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	ev := make(chan forge.Event, 100)
+	_, done := startWatch(t, f, q, func() int { return 1 }, ev)
+	nextKind(t, ev, forge.EventStats)
+	s.mu.Lock()
+	delete(s.sets, q.ID)
+	s.mu.Unlock()
+	again, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	if again.ID == q.ID {
+		t.Fatal("same ID")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, forge.ErrNoQueue) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Watch goes on, on another scale set's name")
+	}
+}
+
+// A message whose events weren't all told isn't acknowledged: GitHub keeps it
+// for the next session. Counts in a message aren't fresh; only a session's
+// first are.
+func TestUntoldMessageNotAcknowledged(t *testing.T) {
+	s := newStandIn(t)
+	f := s.forge()
+	q, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	ev := make(chan forge.Event) // taken one by one
+	stop, done := startWatch(t, f, q, func() int { return 1 }, ev)
+	if e := <-ev; e.Kind != forge.EventStats || !e.Fresh {
+		t.Fatalf("%+v", e)
+	}
+	s.addJob(q.ID, "burner-linux") // available: acquired, then assigned in the next message
+	time.Sleep(100 * time.Millisecond)
+	_, acked, _, _ := s.snapshot()
+	before := len(acked)
+	stop() // with JobAssigned waiting to be taken
+	<-done
+	_, acked, _, _ = s.snapshot()
+	if len(acked) != before {
+		t.Fatalf("acknowledged a message whose events weren't told: %v", acked)
+	}
+
+	s2 := newStandIn(t)
+	f2 := s2.forge()
+	q2, _ := f2.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
+	ev2 := make(chan forge.Event, 100)
+	startWatch(t, f2, q2, func() int { return 1 }, ev2)
+	nextKind(t, ev2, forge.EventStats)
+	s2.addJob(q2.ID, "burner-linux")
+	nextKind(t, ev2, forge.EventJobAssigned)
+	if e := nextKind(t, ev2, forge.EventStats); e.Fresh {
+		t.Fatal("a message's counts marked fresh")
+	}
 }
