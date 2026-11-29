@@ -103,7 +103,8 @@ func TestImageRedirectElsewhereRefused(t *testing.T) {
 
 func TestImageBadDigest(t *testing.T) {
 	for _, d := range []string{"md5:abc", "sha256:abc", "sha256:" + strings.Repeat("a", 63), "sha256:" + strings.Repeat("a", 65),
-		"sha256:" + strings.Repeat("g", 64), "sha256:" + strings.Repeat("A", 64), ""} {
+		"sha256:" + strings.Repeat("g", 64), "sha256:" + strings.Repeat("A", 64), "sha512:" + strings.Repeat("a", 64),
+		"md5:" + strings.Repeat("a", 64), ""} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				w.Write([]byte(`{"token":"t"}`))

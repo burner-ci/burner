@@ -156,7 +156,16 @@ var cliEnv = []string{"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_C
 // command would read it as its own, and go to another daemon or elsewhere.
 func reservedEnv(name string) bool {
 	u := strings.ToUpper(name)
-	return u == "PATH" || u == "HOME" || strings.HasPrefix(u, "DOCKER_")
+	switch u {
+	case "PATH", "HOME", "TMPDIR", "SHELL", "USER", "NO_PROXY":
+		return true
+	}
+	for _, p := range []string{"DOCKER_", "BUILDX_", "BUILDKIT_", "COMPOSE_", "GO", "LD_", "DYLD_", "SSL_", "SSH_", "XDG_", "CGO_"} {
+		if strings.HasPrefix(u, p) {
+			return true
+		}
+	}
+	return strings.HasSuffix(u, "_PROXY")
 }
 
 // CLI is the docker command, run with a short, explicit environment.
@@ -172,6 +181,8 @@ func (CLI) Run(ctx context.Context, args []string, extraEnv []string, stdin io.R
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdin = stdin
 	cmd.Stdout, cmd.Stderr = stdout, stderr
+	// A stdin that never ends mustn't hold Run after docker is gone.
+	cmd.WaitDelay = 5 * time.Second
 	return cmd.Run()
 }
 
@@ -202,13 +213,31 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
+// maxAnswer bounds what burner takes in of a docker command's output: some of
+// it comes from inside an instance.
+const maxAnswer = 1 << 20
+
+type capped struct {
+	b   bytes.Buffer
+	max int
+}
+
+var errTooLong = errors.New("docker's answer is too long")
+
+func (c *capped) Write(p []byte) (int, error) {
+	if c.b.Len()+len(p) > c.max {
+		return 0, errTooLong
+	}
+	return c.b.Write(p)
+}
+
 func (d *Docker) run(ctx context.Context, args ...string) (string, error) {
-	var out bytes.Buffer
+	out := &capped{max: maxAnswer}
 	errOut := &tail{max: 4096}
-	if err := d.o.Docker.Run(ctx, args, nil, nil, &out, errOut); err != nil {
+	if err := d.o.Docker.Run(ctx, args, nil, nil, out, errOut); err != nil {
 		return "", &dockerError{args: args, stderr: strings.TrimSpace(errOut.String()), err: err}
 	}
-	return strings.TrimSpace(out.String()), nil
+	return strings.TrimSpace(out.b.String()), nil
 }
 
 type dockerError struct {
@@ -236,6 +265,11 @@ func notFound(err error, kind, name string) bool {
 		return false
 	}
 	msg := strings.TrimPrefix(strings.TrimPrefix(de.stderr, "Error: "), "Error response from daemon: ")
+	if kind == "image" {
+		// Docker names a docker.io image back by its short form (alpine:3.22@…):
+		// any one-line "no such image" will do, the worst of it being a pull.
+		return strings.HasPrefix(msg, "No such image: ") && !strings.Contains(msg, "\n")
+	}
 	switch msg {
 	case "No such " + kind + ": " + name, "No such object: " + name:
 		return true
@@ -279,6 +313,9 @@ func (d *Docker) Profile(template string) (env.Profile, error) {
 
 // checkTemplate takes an image by digest only: a tag can move.
 func checkTemplate(t string) error {
+	if strings.HasPrefix(t, "-") || strings.ContainsAny(t, " \t\n") {
+		return fmt.Errorf("the image %q is not an image name", t)
+	}
 	if !strings.Contains(t, "@sha256:") && !(strings.HasPrefix(t, "sha256:") && len(t) == 71) {
 		return fmt.Errorf("the image %q is not named by its digest (name@sha256:…)", t)
 	}
@@ -303,6 +340,9 @@ func (d *Docker) Ready(ctx context.Context, template string) error {
 			return fmt.Errorf("the runner image %s can't be had: %w", template, err)
 		}
 	}
+	d.mu.Lock()
+	d.holderID = "" // asked again: it may have been removed since
+	d.mu.Unlock()
 	if _, err := d.holder(ctx); err != nil {
 		if !notFound(err, "image", HolderImage()) {
 			return err
@@ -422,7 +462,9 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 	}
 	defer func() {
 		if err != nil {
-			if derr := d.Destroy(context.WithoutCancel(ctx), handle, ""); derr != nil {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+			defer cancel()
+			if derr := d.Destroy(cctx, handle, ""); derr != nil {
 				err = errors.Join(err, fmt.Errorf("and cleaning up after it: %w", derr))
 			}
 		}
@@ -468,7 +510,9 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 	return id, nil
 }
 
-const pid1 = `trap 'exit 0' TERM; while :; do sleep 2147483647 & wait $!; done`
+// No TERM trap: PID 1 without a handler ignores the signals sent to it from
+// inside, so the job can't stop it; burner removes an instance with SIGKILL.
+const pid1 = `while :; do sleep 2147483647 & wait $!; done`
 
 // waitRule waits until the holder says its rule is in place, and checks it.
 func (d *Docker) waitRule(ctx context.Context, holder string) error {
@@ -535,7 +579,12 @@ var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // The wrapper an Exec's command runs under: it writes the command's own exit
 // code where Exec then reads it. No code written means the command's outcome
 // isn't known, whatever docker exec's own exit code says.
-const wrapper = `"$@"; c=$?; echo $c > "$BURNER_EXIT_FILE"; exit $c`
+const wrapper = `("$@"); c=$?; echo $c > "$BURNER_EXIT_FILE"; exit $c`
+
+// The exit code an Exec returns is what the command reports, trusted no more
+// than the job is: it could exit with any code, or write any to the file. A
+// command can also leave processes behind after it ends, which is why an
+// instance is destroyed after its job, whatever Exec said.
 
 // Exec runs a command in the job's container. Its environment goes to the
 // docker process's own environment and is named, not given, on docker's
@@ -545,19 +594,20 @@ func (d *Docker) Exec(ctx context.Context, handle string, c env.Command, out io.
 	if len(c.Args) == 0 {
 		return -1, errors.New("no command")
 	}
+	// Whatever stops the command from running is the instance's failure.
 	o, ok, err := d.inspect(ctx, "container", handle)
 	if err != nil {
-		return -1, err
+		return -1, fmt.Errorf("%w: %w", env.ErrNoExitCode, err)
 	}
 	if !ok {
-		return -1, fmt.Errorf("no instance %s", handle)
+		return -1, fmt.Errorf("no instance %s: %w", handle, env.ErrNoExitCode)
 	}
 	if err := ours(o, "container", handle, handle); err != nil {
-		return -1, err
+		return -1, fmt.Errorf("%w: %w", env.ErrNoExitCode, err)
 	}
 	state, err := d.run(ctx, "container", "inspect", "--format", "{{.State.Status}}", o.id)
 	if err != nil {
-		return -1, err
+		return -1, fmt.Errorf("%w: %w", env.ErrNoExitCode, err)
 	}
 	if state != "running" {
 		return -1, fmt.Errorf("instance %s is %s: %w", handle, state, env.ErrNoExitCode)
@@ -606,10 +656,13 @@ func (d *Docker) Exec(ctx context.Context, handle string, c env.Command, out io.
 		}
 		return -1, ctx.Err()
 	}
-	code, err := d.run(after, "exec", "--user", "0", o.id, "sh", "-c", `cat "$1" && rm -f "$1"`, "burner-exit", exitFile)
+	// The file is the command's own, as its exit code is: a job can write any
+	// code there, as it could exit with any. What it can't do is make this
+	// read run long or large: a few bytes, whatever the file is.
+	code, err := d.run(after, "exec", "--user", "0", o.id, "sh", "-c", `[ -f "$1" ] && [ ! -L "$1" ] && head -c 8 -- "$1"; rm -f -- "$1"`, "burner-exit", exitFile)
 	n, perr := strconv.Atoi(code)
 	if err != nil || perr != nil || n < 0 || n > 255 {
-		return -1, fmt.Errorf("%w: docker exec: %v: %s", env.ErrNoExitCode, runErr, strings.TrimSpace(errTail.String()))
+		return -1, fmt.Errorf("%w: docker exec: %v: %s", env.ErrNoExitCode, runErr, printable(strings.TrimSpace(errTail.String())))
 	}
 	return n, nil
 }
@@ -648,4 +701,15 @@ func (d *Docker) Destroy(ctx context.Context, handle, instanceID string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// printable keeps a job's text from carrying control sequences into an error
+// that reaches a log or a terminal.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0)) {
+			return r
+		}
+		return -1
+	}, s)
 }

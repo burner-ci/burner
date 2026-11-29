@@ -40,6 +40,8 @@ type fakeDocker struct {
 	killed    bool                // a kill -KILL -1 ran in the job's container
 	holderTag string              // what the holder's tag points to; empty is burner's holder
 	before    func(args []string) // called first, for each command
+	noFile    bool                // docker exec succeeds, and the wrapper's file isn't there
+	fileCode  string              // what the file holds, when set
 	streams   bool                // docker exec writes stdout and stderr at once, as the real one's two copiers do
 	next      int
 }
@@ -76,7 +78,7 @@ func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader,
 	if f.before != nil {
 		f.before(args)
 	}
-	if err := ctx.Err(); err != nil && !(args[0] == "exec" && f.execBlock) {
+	if err := ctx.Err(); err != nil && !(args[0] == "exec" && f.execBlock && !slices.Contains(args, "kill -KILL -1 2>/dev/null; true")) {
 		return err // as exec.CommandContext: a command with its context ended doesn't run
 	}
 	for _, a := range args {
@@ -153,6 +155,9 @@ func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader,
 	case args[0] == "exec" && strings.HasSuffix(args[1], "-holder"):
 		switch {
 		case args[2] == "iptables" && args[4] == "-S":
+			if len(args) != 5 {
+				f.t.Errorf("the rule read back in part: %v", args)
+			}
 			if f.rules != "" {
 				fmt.Fprint(stdout, f.rules)
 			} else {
@@ -166,11 +171,20 @@ func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader,
 			}
 		}
 	case args[0] == "exec" && slices.Contains(args, "kill -KILL -1 2>/dev/null; true"):
+		if args[1] != "--user" || args[2] != "0" {
+			f.t.Errorf("the kill doesn't run as root, and can't reach the job's processes: %v", args)
+		}
 		f.killed = true
 	case args[0] == "exec" && slices.Contains(args, "burner-exit"):
-		if f.execLost {
-			fmt.Fprintln(stderr, "cat: can't open: No such file or directory")
-			return errors.New("exit status 1")
+		if args[1] != "--user" || args[2] != "0" {
+			f.t.Errorf("the exit code isn't read as root: %v", args)
+		}
+		if f.execLost || f.noFile {
+			return nil // nothing to read: head prints nothing
+		}
+		if f.fileCode != "" {
+			fmt.Fprintln(stdout, f.fileCode)
+			return nil
 		}
 		fmt.Fprintln(stdout, f.execCode)
 	case args[0] == "exec":
@@ -199,10 +213,10 @@ func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader,
 		}
 		if f.execLost {
 			fmt.Fprintln(stderr, "Error response from daemon: OCI runtime exec failed")
-			return errors.New("exit status 126")
+			return exitErr(126)
 		}
 		if f.execCode != 0 {
-			return &exec.ExitError{}
+			return exitErr(f.execCode)
 		}
 	}
 	return nil
@@ -481,8 +495,8 @@ func TestExecKeepsValuesOffTheCommandLine(t *testing.T) {
 			t.Errorf("the name %q passed", name)
 		}
 	}
-	if _, err := d.Exec(context.Background(), "burner-linux-nosuchthing", env.Command{Args: []string{"x"}}, &out); err == nil {
-		t.Fatal("exec in a missing instance")
+	if _, err := d.Exec(context.Background(), "burner-linux-nosuchthing", env.Command{Args: []string{"x"}}, &out); !errors.Is(err, env.ErrNoExitCode) {
+		t.Fatalf("exec in a missing instance: %v", err)
 	}
 }
 
@@ -590,5 +604,122 @@ func TestCLIEnvironmentIsReserved(t *testing.T) {
 		if !reservedEnv(k) {
 			t.Errorf("%s reaches the docker command, but a command's environment could set it", k)
 		}
+	}
+}
+
+// What burner takes in of a docker command's answer is bounded: some of it
+// comes from inside the instance (a job can make its exit file endless).
+func TestAnswersBounded(t *testing.T) {
+	big := &bigDocker{}
+	d := New(Options{Docker: big})
+	if _, err := d.run(context.Background(), "exec", "x"); !errors.Is(err, errTooLong) {
+		t.Fatalf("%v", err)
+	}
+}
+
+type bigDocker struct{}
+
+func (bigDocker) Run(_ context.Context, _, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+	chunk := make([]byte, 64<<10)
+	for range 1 << 10 { // 64 MiB, if all of it were taken
+		if _, err := stdout.Write(chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// exitErr is a real *exec.ExitError with code, as the docker command gives.
+func exitErr(code int) error {
+	err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
+	return err
+}
+
+// Never docker's own exit status: no file, or a file that isn't a code, is
+// ErrNoExitCode, whatever docker exec exited with.
+func TestNoFileNoCode(t *testing.T) {
+	h := "burner-linux-abcdefghij"
+	for name, set := range map[string]func(*fakeDocker){
+		"docker failed (126)":    func(f *fakeDocker) { f.execLost = true },
+		"docker said 0, no file": func(f *fakeDocker) { f.noFile = true },
+		"a code over 255":        func(f *fakeDocker) { f.fileCode = "300" },
+		"not a number":           func(f *fakeDocker) { f.fileCode = "x" },
+	} {
+		f := newFake(t)
+		f.put("container", h, strings.Repeat("a", 64), h)
+		set(f)
+		if code, err := New(Options{Docker: f}).Exec(context.Background(), h, env.Command{Args: []string{"x"}}, io.Discard); !errors.Is(err, env.ErrNoExitCode) || code != -1 {
+			t.Errorf("%s: %d %v", name, code, err)
+		}
+	}
+}
+
+// A removal that fails leaves the object owed.
+func TestFailedRemovalIsOwed(t *testing.T) {
+	for _, fail := range []string{"rm", "network rm"} {
+		f := newFake(t)
+		d := New(Options{Docker: f})
+		h := "burner-linux-abcdefghij"
+		if _, err := d.Create(context.Background(), img, h); err != nil {
+			t.Fatal(err)
+		}
+		f.failRun = fail
+		if err := d.Destroy(context.Background(), h, ""); err == nil {
+			t.Errorf("%s failing: Destroy says done", fail)
+		}
+	}
+}
+
+// Ready asks for the holder image again: one removed since is built anew.
+func TestReadyAsksAgain(t *testing.T) {
+	f := newFake(t)
+	d := New(Options{Docker: f})
+	if err := d.Ready(context.Background(), img); err != nil {
+		t.Fatal(err)
+	}
+	f.holderTag = "sha256:" + strings.Repeat("7", 64) + "|holder" // rebuilt meanwhile
+	if err := d.Ready(context.Background(), img); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); err != nil {
+		t.Fatal(err)
+	}
+	if run := strings.Join(f.ran("run")[0], " "); !strings.Contains(run, strings.Repeat("7", 64)) {
+		t.Fatalf("ran the old holder: %s", run)
+	}
+}
+
+func TestReservedNames(t *testing.T) {
+	for _, n := range []string{"PATH", "HOME", "DOCKER_HOST", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "NO_PROXY",
+		"SSL_CERT_FILE", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "SSH_AUTH_SOCK", "GODEBUG", "TMPDIR", "XDG_CONFIG_HOME"} {
+		if !reservedEnv(n) {
+			t.Errorf("%s accepted", n)
+		}
+	}
+	for _, n := range []string{"ACTIONS_RUNNER_INPUT_JITCONFIG", "RUNNER_NAME", "CI"} {
+		if reservedEnv(n) {
+			t.Errorf("%s refused", n)
+		}
+	}
+}
+
+func TestTemplateNotAnOption(t *testing.T) {
+	for _, bad := range []string{"--volume=/:/host@sha256:" + strings.Repeat("a", 64), "a b@sha256:" + strings.Repeat("a", 64)} {
+		if err := checkTemplate(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestImageNotFoundShortForm(t *testing.T) {
+	ref := "docker.io/library/alpine:3.22@sha256:" + strings.Repeat("0", 64)
+	if !notFound(&dockerError{stderr: "Error response from daemon: No such image: alpine:3.22@sha256:" + strings.Repeat("0", 64)}, "image", ref) {
+		t.Fatal("Docker's short form not read as missing")
+	}
+}
+
+func TestErrorsArePrintable(t *testing.T) {
+	if got := printable("a\x1b[31mred\x07\nb\u0085c"); got != "a[31mred\nbc" {
+		t.Fatalf("%q", got)
 	}
 }
