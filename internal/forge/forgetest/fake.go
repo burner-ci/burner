@@ -41,7 +41,11 @@ type Fake struct {
 	Reassign time.Duration
 	// Poll is the watcher's tick.
 	Poll time.Duration
-	Now  func() time.Time
+	// LagCounts makes the counts that come with a message those from before
+	// it, as GitHub's are: the counts with a "job ended" still have the job,
+	// and a later message brings them as they are.
+	LagCounts bool
+	Now       func() time.Time
 
 	mu      sync.Mutex
 	repos   map[string]forge.RepoInfo
@@ -58,6 +62,8 @@ type queue struct {
 	session  *session
 	capacity int           // as its watcher last told it
 	pending  []forge.Event // what no session has delivered yet
+	lagged   *forge.Stats  // LagCounts: the counts the next message carries
+	sent     forge.Stats   // the counts the last message carried
 }
 
 type session struct {
@@ -297,7 +303,25 @@ func (f *Fake) serve(ctx context.Context, queueID int, s *session, capacity func
 		f.tell()
 		// Counts come with a message: only when there is something to tell.
 		if len(q.pending) > 0 && q.pending[len(q.pending)-1].Kind != forge.EventStats {
-			q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: f.stats(queueID)})
+			st := f.stats(queueID)
+			if f.LagCounts {
+				if q.lagged != nil {
+					st, *q.lagged = *q.lagged, st
+				} else {
+					cur := st
+					q.lagged = &cur
+				}
+			}
+			q.sent = st
+			q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: st})
+		}
+		// GitHub follows counts that lagged with a message of the counts as
+		// they are.
+		if f.LagCounts && len(q.pending) == 0 && q.lagged != nil {
+			if now := f.stats(queueID); now != q.sent {
+				*q.lagged, q.sent = now, now
+				q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: now})
+			}
 		}
 		var e forge.Event
 		has := len(q.pending) > 0

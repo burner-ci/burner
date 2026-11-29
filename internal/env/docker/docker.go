@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -55,13 +56,13 @@ var blocked = []string{
 
 // ruleListing is the rule as `iptables -S` prints it once in place: all of the
 // filter table, and nothing else.
-func ruleListing() string {
+func ruleListing(host ...string) string {
 	var b strings.Builder
 	b.WriteString("-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT ACCEPT\n")
 	b.WriteString("-A INPUT -i lo -j ACCEPT\n")
 	b.WriteString("-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n")
 	b.WriteString("-A OUTPUT -o lo -j ACCEPT\n")
-	for _, n := range blocked {
+	for _, n := range append(slices.Clone(blocked), host...) {
 		fmt.Fprintf(&b, "-A OUTPUT -d %s -j REJECT --reject-with icmp-port-unreachable\n", n)
 	}
 	return b.String()
@@ -69,7 +70,7 @@ func ruleListing() string {
 
 // RuleScript is what the holder runs: the firewall first, and only then the
 // mark that says it is in place. Exported for the tests that prove it.
-func RuleScript() string {
+func RuleScript(host ...string) string {
 	var b strings.Builder
 	b.WriteString("set -eu\n")
 	b.WriteString("iptables -w -P INPUT DROP\n")
@@ -78,7 +79,7 @@ func RuleScript() string {
 	b.WriteString("iptables -w -P FORWARD DROP\n")
 	// Docker's resolver answers on 127.0.0.11, over lo: names still resolve.
 	b.WriteString("iptables -w -A OUTPUT -o lo -j ACCEPT\n")
-	for _, n := range blocked {
+	for _, n := range append(slices.Clone(blocked), host...) {
 		fmt.Fprintf(&b, "iptables -w -A OUTPUT -d %s -j REJECT\n", n)
 	}
 	b.WriteString("[ \"$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)\" = 1 ]\n")
@@ -97,6 +98,10 @@ type Options struct {
 	User string
 	// HolderScript replaces RuleScript, for tests that need it to fail.
 	HolderScript string
+	// HostAddrs lists the host's own addresses, asked at each Create: the
+	// public ones are refused too (a server's own address isn't in any
+	// non-public range). Nil is the machine's interfaces.
+	HostAddrs func() ([]net.IP, error)
 	// ReadyTimeout bounds the wait for the holder's rule.
 	ReadyTimeout time.Duration
 	// Docker runs the docker CLI; nil is the real one.
@@ -131,8 +136,8 @@ func New(o Options) *Docker {
 	if o.User == "" {
 		o.User = "runner"
 	}
-	if o.HolderScript == "" {
-		o.HolderScript = RuleScript()
+	if o.HostAddrs == nil {
+		o.HostAddrs = interfaceAddrs
 	}
 	if o.ReadyTimeout == 0 {
 		o.ReadyTimeout = 30 * time.Second
@@ -484,11 +489,19 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 	if !d.o.noIPv6Sysctl {
 		args = append(args, "--sysctl", "net.ipv6.conf.all.disable_ipv6=1")
 	}
-	args = append(args, "--entrypoint", "sh", holderImage, "-c", d.o.HolderScript)
+	host, err := d.hostPublic()
+	if err != nil {
+		return "", fmt.Errorf("listing the host's addresses: %w", err)
+	}
+	script := d.o.HolderScript
+	if script == "" {
+		script = RuleScript(host...)
+	}
+	args = append(args, "--entrypoint", "sh", holderImage, "-c", script)
 	if _, err := d.run(ctx, args...); err != nil {
 		return "", fmt.Errorf("starting the firewall holder: %w", err)
 	}
-	if err := d.waitRule(ctx, holder); err != nil {
+	if err := d.waitRule(ctx, holder, host); err != nil {
 		return "", err
 	}
 	// The job: in the holder's namespace, without the capabilities to change it
@@ -515,7 +528,7 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 const pid1 = `while :; do sleep 2147483647 & wait $!; done`
 
 // waitRule waits until the holder says its rule is in place, and checks it.
-func (d *Docker) waitRule(ctx context.Context, holder string) error {
+func (d *Docker) waitRule(ctx context.Context, holder string, host []string) error {
 	deadline := time.Now().Add(d.o.ReadyTimeout)
 	for {
 		if _, err := d.run(ctx, "exec", holder, "test", "-f", "/run/burner-ready"); err == nil {
@@ -545,7 +558,7 @@ func (d *Docker) waitRule(ctx context.Context, holder string) error {
 	if err != nil {
 		return fmt.Errorf("reading the network rule back: %w", err)
 	}
-	if rules != strings.TrimSpace(ruleListing()) {
+	if rules != strings.TrimSpace(ruleListing(host...)) {
 		return fmt.Errorf("the network rule in place isn't burner's, so the job doesn't start:\n%s", rules)
 	}
 	v6, err := d.run(ctx, "exec", holder, "cat", "/proc/sys/net/ipv6/conf/all/disable_ipv6")
@@ -712,4 +725,46 @@ func printable(s string) string {
 		}
 		return -1
 	}, s)
+}
+
+func interfaceAddrs() ([]net.IP, error) {
+	as, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []net.IP
+	for _, a := range as {
+		if n, ok := a.(*net.IPNet); ok {
+			out = append(out, n.IP)
+		}
+	}
+	return out, nil
+}
+
+// hostPublic is the host's own IPv4 addresses that no range of the rule
+// covers, as /32s, sorted. IPv6 is off in an instance.
+func (d *Docker) hostPublic() ([]string, error) {
+	ips, err := d.o.HostAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var nets []*net.IPNet
+	for _, b := range blocked {
+		_, n, _ := net.ParseCIDR(b)
+		nets = append(nets, n)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, ip := range ips {
+		v4 := ip.To4()
+		if v4 == nil || slices.ContainsFunc(nets, func(n *net.IPNet) bool { return n.Contains(v4) }) {
+			continue
+		}
+		if s := v4.String() + "/32"; !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }

@@ -588,3 +588,27 @@ func (f *Fake) queueOfLocked(r forge.Repo, id int) (*queue, error) {
 	defer f.mu.Unlock()
 	return f.queueOf(r, id)
 }
+
+// With LagCounts, as on GitHub: the counts that come with "job ended" still
+// have the job; the next message's counts don't.
+func TestLagCounts(t *testing.T) {
+	f, _ := setup(t)
+	f.LagCounts = true
+	q, _ := f.Queue(context.Background(), repo, "burner-linux-a", []string{"burner-linux"})
+	ev, _, _ := watch(t, f, q, "a", 1)
+	next(t, ev, forge.EventStats)
+	j := f.AddJob(repo, "burner-linux")
+	next(t, ev, forge.EventJobAssigned)
+	r, _ := f.NewRunner(context.Background(), repo, q.ID, "r1")
+	f.Online(repo, r.Name)
+	for e := next(t, ev, forge.EventStats); e.Stats.Assigned != 1; e = next(t, ev, forge.EventStats) {
+	}
+	f.Finish(j.ID, "succeeded")
+	next(t, ev, forge.EventJobEnded)
+	if e := next(t, ev, forge.EventStats); e.Stats.Assigned != 1 {
+		t.Fatalf("the counts with the end: %+v", e.Stats)
+	}
+	if e := next(t, ev, forge.EventStats); e.Stats.Assigned != 0 {
+		t.Fatalf("the next counts: %+v", e.Stats)
+	}
+}

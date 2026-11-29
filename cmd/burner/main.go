@@ -10,17 +10,19 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/burner-ci/burner/internal/cli"
 	"github.com/burner-ci/burner/internal/config"
 	"github.com/burner-ci/burner/internal/forge/github"
 	"github.com/burner-ci/burner/internal/fsys"
+	"github.com/burner-ci/burner/internal/serve"
 )
 
 var version = "dev"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	dir, err := config.DefaultDir()
 	if err != nil {
@@ -37,6 +39,13 @@ func main() {
 		Stdout:    os.Stdout,
 		Stderr:    os.Stderr,
 		Version:   version,
+		Serve: func(ctx context.Context) error {
+			state, err := serve.StateDir()
+			if err != nil {
+				return err
+			}
+			return serve.Run(ctx, serve.Options{ConfigDir: dir, StateDir: state, Out: os.Stdout})
+		},
 	}))
 }
 
