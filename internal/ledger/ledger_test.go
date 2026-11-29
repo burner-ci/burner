@@ -975,6 +975,112 @@ func (w *world) checkAfterLoss(name string, preload int, finished []Attempt) {
 	}
 }
 
+// An owner whose life can't be told is left alone and reported, with its lease.
+func TestUnknownLiveness(t *testing.T) {
+	w := newWorld(t)
+	if _, err := w.lifecycle(ctx, w.open(ownerA, nil), 3); err != nil {
+		t.Fatal(err)
+	}
+	w.live.unknown = map[Owner]bool{ownerA: true}
+	w.live.kill(ownerA) // dead, but nothing can tell
+	lb := w.open(ownerB, nil)
+	rep, err := lb.Recover(ctx, w.live, w.settlers())
+	if err != nil || rep.Adopted != 0 || len(rep.Unknown) != 1 || rep.Unknown[0].Owner != ownerA || rep.Unknown[0].Attempts != 1 {
+		t.Fatalf("%+v %v", rep, err)
+	}
+	if a := mustOne(t, lb); a.Owner != ownerA || a.Settling || len(w.b.destroys) != 0 {
+		t.Fatalf("touched: %+v", a)
+	}
+	// A job owner with no way to ask about jobs is unknown too, not alive forever.
+	if _, err := w.open(JobOwner("gitlab", "7"), nil).Begin(spec, 5); err != nil {
+		t.Fatal(err)
+	}
+	rep, _ = lb.Recover(ctx, Processes{}, w.settlers())
+	found := false
+	for _, u := range rep.Unknown {
+		found = found || u.Owner.Kind == OwnerJob
+	}
+	if !found {
+		t.Fatalf("job owner without a checker not reported: %+v", rep)
+	}
+}
+
+// Someone else's instance came to be under one of our handles (ours went, a
+// new one got the name): the backend ID recorded at create keeps it safe.
+func TestForeignInstanceUnderOurHandle(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, l, 3); err != nil { // created, with its backend ID
+		t.Fatal(err)
+	}
+	a := mustOne(t, l)
+	w.b.mu.Lock()
+	w.b.inst[a.Handle] = "someone-elses"
+	w.b.foreign[a.Handle] = true
+	w.b.mu.Unlock()
+	if done, _ := l.Settle(ctx, a.ID, "", w.settlers()); done {
+		t.Fatal("settled by destroying another's instance")
+	}
+	if w.b.violation != "" || w.b.inst[a.Handle] != "someone-elses" {
+		t.Fatalf("foreign instance destroyed: %s", w.b.violation)
+	}
+	if a := mustOne(t, l); !a.OwesInstance() || a.LastError == "" {
+		t.Fatalf("not reported: %+v", a)
+	}
+}
+
+// A ledger write that fails during Recover is Recover's error, not swallowed.
+func TestRecoverReportsStoreErrors(t *testing.T) {
+	w := newWorld(t)
+	if _, err := w.lifecycle(ctx, w.open(ownerA, nil), 9); err != nil {
+		t.Fatal(err)
+	}
+	w.live.kill(ownerA)
+	ffs := &fsystest.Faulty{FS: fsys.OS{}, Survive: true}
+	lb := w.open(ownerB, ffs)
+	ffs.FailAt = ffs.Ops() + 6 + 1 // past the adoption's write, at the first strike
+	_, err := lb.Recover(ctx, w.live, w.settlers())
+	if !errors.Is(err, fsystest.ErrInjected) {
+		t.Fatalf("recover hid a failed write: %v", err)
+	}
+	w.recoverAll(ctx, lb)
+	w.clean(lb)
+}
+
+// Settling an attempt that another call settled meanwhile is success.
+func TestSettleTwice(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	id, err := w.lifecycle(ctx, l, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done, err := l.Settle(ctx, id, "", w.settlers()); !done || err != nil {
+		t.Fatalf("second settle: %v %v", done, err)
+	}
+	if _, err := l.Settle(ctx, randomID(), "", w.settlers()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown attempt: %v", err)
+	}
+}
+
+// A ledger file that went missing where a journal shows one was kept: Init
+// doesn't start an empty one.
+func TestInitRefusesALostLedger(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	if _, err := w.lifecycle(ctx, l, 0); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(w.dir, fileName))
+	var ue *UnreadableError
+	if _, err := Init(w.dir, w.opts(ownerA, nil)); !errors.As(err, &ue) {
+		t.Fatalf("init over a lost ledger: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.dir, fileName)); err == nil {
+		t.Fatal("an empty ledger was started")
+	}
+}
+
 func mustOne(t *testing.T, l *Ledger) Attempt {
 	t.Helper()
 	all, err := l.Attempts()

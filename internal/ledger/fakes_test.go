@@ -79,11 +79,11 @@ func (b *fakeBackend) Destroy(_ context.Context, handle, id string) error {
 	if !ok {
 		return nil
 	}
-	if b.foreign[handle] {
-		b.violation = "destroyed a foreign instance " + handle
-	}
 	if id != "" && got != id {
 		return fmt.Errorf("fake: %s is %s, not %s", handle, got, id)
+	}
+	if b.foreign[handle] {
+		b.violation = "destroyed a foreign instance " + handle
 	}
 	delete(b.inst, handle)
 	b.destroys = append(b.destroys, handle)
@@ -219,8 +219,9 @@ func (c *clock) advance(d time.Duration) {
 
 // fakeLive says an owner is dead when it is in dead.
 type fakeLive struct {
-	mu   sync.Mutex
-	dead map[Owner]bool
+	mu      sync.Mutex
+	dead    map[Owner]bool
+	unknown map[Owner]bool // can't be told
 }
 
 func (f *fakeLive) kill(o Owner) {
@@ -235,6 +236,9 @@ func (f *fakeLive) kill(o Owner) {
 func (f *fakeLive) Alive(_ context.Context, o Owner) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.unknown[o] {
+		return false, errors.New("fake: can't tell")
+	}
 	return !f.dead[o], nil
 }
 

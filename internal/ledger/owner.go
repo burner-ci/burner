@@ -67,8 +67,8 @@ type Liveness interface {
 }
 
 // Processes is the Liveness of this machine: a process is alive while one runs
-// under its ID with its start token. A job is asked of Jobs; without it, a job
-// is taken to be alive, since nothing here can say it ended.
+// under its ID with its start token. A job is asked of Jobs; without it, a
+// job's life can't be told, and Recover reports its attempts as unknown.
 type Processes struct {
 	Jobs func(ctx context.Context, o Owner) (bool, error)
 }
@@ -83,7 +83,7 @@ func (p Processes) Alive(ctx context.Context, o Owner) (bool, error) {
 		return exists && start == o.Start, nil
 	case OwnerJob:
 		if p.Jobs == nil {
-			return true, nil
+			return false, fmt.Errorf("ledger: nothing here can ask whether %s still runs", o)
 		}
 		return p.Jobs(ctx, o)
 	}

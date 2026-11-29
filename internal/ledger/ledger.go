@@ -94,7 +94,8 @@ func newLedger(dir string, o Options) (*Ledger, error) {
 }
 
 // Init makes an empty ledger in dir if there is none, and otherwise checks that
-// the one there can be read. It never writes over a ledger file.
+// the one there can be read. It never writes over a ledger file, and refuses to
+// start an empty one where a journal shows a ledger was kept before.
 func Init(dir string, o Options) (*Ledger, error) {
 	l, err := newLedger(dir, o)
 	if err != nil {
@@ -107,6 +108,12 @@ func Init(dir string, o Options) (*Ledger, error) {
 		_, err := l.read()
 		if !errors.Is(err, ErrNoLedger) {
 			return err
+		}
+		// A journal means a ledger was kept here: the file was lost, not
+		// never made. Starting an empty one would forget what it held.
+		if _, jerr := l.fs.ReadFile(l.path(journalName)); jerr == nil {
+			return &UnreadableError{Path: l.path(fileName), Err: ErrNoLedger,
+				Reason: "it is missing, but the journal next to it shows a ledger was kept here"}
 		}
 		return l.write(&state{})
 	})
