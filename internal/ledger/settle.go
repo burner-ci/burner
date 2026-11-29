@@ -83,9 +83,22 @@ func (e *waitError) Error() string {
 // Settle destroys the instance first, which ends a job under way. To give up on
 // a runner that may be taking a job at that moment, use GiveUp.
 func (l *Ledger) Settle(ctx context.Context, id, outcome string, s Settlers) (done bool, err error) {
+	// Marked first, before waiting for the lock: a Settle whose context ends
+	// while it waits (or has ended already) still hands the attempt to Recover.
+	if _, err := l.mine(id, func(a *Attempt) error {
+		a.Settling = true
+		if a.Outcome == "" {
+			a.Outcome = outcome
+		}
+		return nil
+	}); errors.Is(err, ErrNotFound) {
+		return l.finishedAlready(id, err)
+	} else if err != nil {
+		return false, err
+	}
 	release, err := l.work(ctx, id)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("%w (the attempt is marked for cleanup, which Recover does)", err)
 	}
 	defer release()
 	return l.settleLocked(ctx, id, outcome, s)

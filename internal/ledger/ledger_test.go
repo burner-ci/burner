@@ -1297,7 +1297,25 @@ func TestSettleWaitHonoursContext(t *testing.T) {
 	if _, err := l.Settle(short, a.ID, "", w.settlers()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("settle behind a held lock: %v", err)
 	}
+	// The waiter that gave up must not have let go of the holder's lock.
+	if r2, ok := l.tryWork(a.ID); ok {
+		r2()
+		t.Fatal("a second caller took the lock while its holder still held it")
+	}
+	// A waiter still waiting gets it when the holder lets go.
+	got := make(chan error, 1)
+	go func() {
+		r, err := l.work(ctx, a.ID)
+		if err == nil {
+			r()
+		}
+		got <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
 	release()
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
 	if done, err := l.Settle(ctx, a.ID, "", w.settlers()); !done || err != nil {
 		t.Fatal(done, err)
 	}

@@ -103,6 +103,11 @@ func (l *Ledger) work(ctx context.Context, id string) (release func(), err error
 	e := l.entry(id)
 	e.refs++
 	l.mu.Unlock()
+	select { // a free lock is taken, whatever the context
+	case e.slot <- struct{}{}:
+		return func() { l.letGo(id, e, true) }, nil
+	default:
+	}
 	select {
 	case e.slot <- struct{}{}:
 		return func() { l.letGo(id, e, true) }, nil
