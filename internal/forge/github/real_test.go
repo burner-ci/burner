@@ -48,10 +48,17 @@ func TestRealCheck(t *testing.T) {
 	}
 }
 
+// BURNER_TEST_PUBLIC_APPROVAL names the approval setting the repo has now
+// (default: first_time_contributors, what a new public repo gets). Only
+// all_external_contributors is admitted, and only with --public.
 func TestRealPublic(t *testing.T) {
 	name := os.Getenv("BURNER_TEST_PUBLIC_REPO")
 	if name == "" {
-		t.Skip("set BURNER_TEST_PUBLIC_REPO to a new public repository you administer")
+		t.Skip("set BURNER_TEST_PUBLIC_REPO to a public repository you administer")
+	}
+	want := os.Getenv("BURNER_TEST_PUBLIC_APPROVAL")
+	if want == "" {
+		want = ApprovalFirstTime
 	}
 	repo, err := forge.ParseRepo(name)
 	if err != nil {
@@ -62,14 +69,19 @@ func TestRealPublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("%+v", info)
-	// What GitHub gives a new public repository.
-	if info.Visibility != forge.Public || !info.Admin || info.ApprovalSetting != ApprovalFirstTime || info.ApprovalForAllOutside {
+	if info.Visibility != forge.Public || !info.Admin || info.ApprovalSetting != want ||
+		info.ApprovalForAllOutside != (want == ApprovalAllOutside) {
 		t.Fatalf("unexpected: %+v", info)
 	}
 	if _, err := policy.Admit(info, false); err == nil {
 		t.Fatal("a public repo admitted without --public")
 	}
-	if _, err := policy.Admit(info, true); err == nil {
-		t.Fatal("a public repo admitted without approval for all outside contributors")
+	notes, err := policy.Admit(info, true)
+	switch {
+	case want == ApprovalAllOutside && err != nil:
+		t.Fatalf("refused with --public and approval for all outside contributors: %v", err)
+	case want != ApprovalAllOutside && err == nil:
+		t.Fatalf("admitted with approval setting %q", want)
 	}
+	t.Logf("with --public: notes %q, err %v", notes, err)
 }

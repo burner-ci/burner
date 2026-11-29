@@ -13,7 +13,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          # The full power-loss set runs on Linux. It runs on an in-memory file
+          # system, so nothing in it depends on the OS; macOS minutes cost ten
+          # times more, and macOS runs the lighter -short set. Every test that
+          # does depend on the OS (real fsync and flock, two processes, process
+          # start times) runs in full on both: -short doesn't trim it.
+          - os: ubuntu-latest
+            short: ""
+          - os: macos-latest
+            short: "-short"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,5 +34,4 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      # No -short here: CI runs the full power-loss set (-short is for local runs).
-      - run: go test -race -count=1 ./...
+      - run: go test -race -count=1 ${{ matrix.short }} ./...

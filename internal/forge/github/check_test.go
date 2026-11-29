@@ -56,7 +56,9 @@ func repoJSON(fullName, visibility string, admin bool) string {
 }
 
 // The real answers, seen on 2026-11-29: Actions settings of a repo, and the
-// approval setting of a new public repo (its default).
+// approval setting of a new public repo (its default). All three values were
+// set and read back on a real public repo that day: they are as documented,
+// and GitHub refuses any other ("Must be one of the following: ...").
 const (
 	actionsJSON  = `{"allowed_actions":"all","enabled":true,"sha_pinning_required":false}`
 	approvalJSON = `{"approval_policy":"first_time_contributors"}`
