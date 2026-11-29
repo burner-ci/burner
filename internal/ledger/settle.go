@@ -323,6 +323,9 @@ type Report struct {
 // NextTry; that isn't Recover's error. The ledger or the journal failing is.
 func (l *Ledger) Recover(ctx context.Context, live Liveness, s Settlers) (Report, error) {
 	var rep Report
+	if err := l.markOrphans(); err != nil {
+		return rep, store(err)
+	}
 	all, err := l.Attempts()
 	if err != nil {
 		return rep, err

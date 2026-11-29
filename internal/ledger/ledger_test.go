@@ -793,36 +793,44 @@ func TestSupplyWhileRunnerRegistered(t *testing.T) {
 	})
 }
 
-// An I/O error inside Begin's write, in a process that lives on: whether or
-// not the entry landed, its lease doesn't stay held by a live process forever.
+// An I/O error inside Begin's write, in a process that lives on, with a caller
+// that only checks the error: whether or not the entry landed, and whether or
+// not marking it given up worked, nothing stays behind and the pool frees.
 func TestBeginWriteErrorInLiveProcess(t *testing.T) {
 	for _, after := range []bool{false, true} {
-		for n := 1; n <= 6; n++ { // create, write, sync, close, rename, sync dir
-			t.Run(fmt.Sprintf("op-%d-after-%v", n, after), func(t *testing.T) {
-				w := newWorld(t)
-				ffs := &fsystest.Faulty{FS: fsys.OS{}, FailAt: n, After: after, Survive: true}
-				l := w.open(ownerA, ffs)
-				a, err := l.Begin(spec, 1)
-				if !errors.Is(err, fsystest.ErrInjected) || a.ID == "" {
-					t.Fatalf("begin: %+v %v", a, err)
-				}
-				if got, _ := l.Attempts(); len(got) == 1 && !got[0].Settling {
-					t.Fatal("a written entry left as if under way")
-				}
-				w.clock.advance(DefaultCreateTimeout)
-				if _, err := l.Recover(ctx, w.live, w.settlers()); err != nil {
-					t.Fatal(err)
-				}
-				w.clean(l)
-				if _, err := l.Begin(spec, 1); err != nil {
-					t.Fatalf("the pool stayed full: %v", err)
-				}
-			})
+		for _, markFails := range []bool{false, true} {
+			for n := 1; n <= 6; n++ { // create, write, sync, close, rename, sync dir
+				t.Run(fmt.Sprintf("op-%d-after-%v-markfails-%v", n, after, markFails), func(t *testing.T) {
+					w := newWorld(t)
+					ffs := &fsystest.Faulty{FS: fsys.OS{}, Survive: true}
+					l := w.open(ownerA, ffs)
+					ffs.FailAt = ffs.Ops() + n
+					if markFails {
+						ffs.Also = ffs.FailAt + 1 // the marking's first operation, right after the fault
+					}
+					if _, err := l.Begin(spec, 1); err != nil { // the caller looks no further
+						var be *BeginError
+						if !errors.As(err, &be) || be.ID == "" || !errors.Is(err, fsystest.ErrInjected) {
+							t.Fatalf("begin: %v", err)
+						}
+					} else {
+						t.Fatal("begin succeeded through a fault")
+					}
+					w.clock.advance(DefaultCreateTimeout)
+					if _, err := l.Recover(ctx, w.live, w.settlers()); err != nil {
+						t.Fatal(err)
+					}
+					w.clean(l)
+					ffs.FailAt, ffs.Also = 0, 0 // a fault not reached (nothing to mark) mustn't hit what follows
+					if _, err := l.Begin(spec, 1); err != nil {
+						t.Fatalf("the pool stayed full: %v", err)
+					}
+				})
+			}
 		}
 	}
 }
 
-// Every append torn by a crash: the journal stays bounded.
 func TestJournalBoundedUnderTornAppends(t *testing.T) {
 	w := newWorld(t)
 	l, err := Open(w.dir, Options{Self: ownerA, Now: w.clock.now, JournalMax: 3})

@@ -30,6 +30,8 @@ type Faulty struct {
 	FailAt  int
 	After   bool
 	Survive bool
+	// Also is a second operation that fails (with Survive), 0 for none.
+	Also int
 
 	mu      sync.Mutex
 	n       int
@@ -61,6 +63,9 @@ func (f *Faulty) step() (fail, doIt bool, err error) {
 		return true, false, ErrCrashed
 	}
 	f.n++
+	if f.Survive && f.Also != 0 && f.n == f.Also {
+		return true, false, ErrInjected
+	}
 	if f.FailAt != 0 && f.n == f.FailAt {
 		f.crashed = !f.Survive
 		f.hit = true

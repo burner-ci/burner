@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/burner-ci/burner/internal/fsys"
@@ -68,6 +69,9 @@ type Ledger struct {
 	jmax int
 
 	createTimeout, registerTimeout time.Duration
+
+	mu      sync.Mutex
+	orphans map[string]bool // attempts whose Begin failed in this process
 }
 
 func newLedger(dir string, o Options) (*Ledger, error) {
@@ -251,10 +255,9 @@ func randomID() string {
 // Begin takes a lease on the pool and writes a new attempt with the handle its
 // instance will be created under, in one step. It fails with ErrPoolFull when
 // the attempts holding the pool's leases number poolSize or more. Only after it
-// returns without an error may the instance be created. On any other error
-// the attempt is returned with its ID: it may have been written, and if so it
-// is marked given up and is settled by Recover; if even that failed, the caller
-// can Settle it.
+// returns without an error may the instance be created. On a failure that may
+// have left the entry written, the error is a *BeginError and the caller owes
+// nothing: Recover settles the entry.
 func (l *Ledger) Begin(s Spec, poolSize int) (Attempt, error) {
 	b := make([]byte, 7)
 	rand.Read(b)
@@ -284,21 +287,76 @@ func (l *Ledger) Begin(s Spec, poolSize int) (Attempt, error) {
 	})
 	if err != nil && !errors.Is(err, ErrPoolFull) {
 		// The entry may be written although the write reported an error (the
-		// rename went through, then the directory sync failed). Mark it given
-		// up, so that Recover settles it instead of it holding its lease for as
-		// long as this process lives. The attempt goes back with its ID.
+		// rename went through, then the directory sync failed). It is marked
+		// given up, so that Recover settles it instead of it holding its lease
+		// for as long as this process lives, and noted in memory in case even
+		// the marking fails: this Ledger's Recover then marks it. The caller
+		// needs to do nothing but not create the instance.
+		l.noteOrphan(a.ID)
 		if _, aerr := l.mine(a.ID, func(x *Attempt) error {
 			x.Settling, x.Outcome = true, "begin failed: "+err.Error()
 			return nil
 		}); aerr != nil && !errors.Is(aerr, ErrNotFound) {
 			err = errors.Join(err, fmt.Errorf("ledger: and marking it given up: %w", aerr))
 		}
-		return a, err
+		return Attempt{}, &BeginError{ID: a.ID, Err: err}
 	}
 	if err != nil {
 		return Attempt{}, err
 	}
 	return a, nil
+}
+
+// BeginError is a Begin that failed in a way that may have left its entry
+// written. Nothing is owed by the caller: the entry, if it is there, is settled
+// by Recover. ID names it, for the log.
+type BeginError struct {
+	ID  string
+	Err error
+}
+
+func (e *BeginError) Error() string {
+	return fmt.Sprintf("ledger: beginning attempt %s: %v (if its entry was written, Recover settles it)", e.ID, e.Err)
+}
+
+func (e *BeginError) Unwrap() error { return e.Err }
+
+func (l *Ledger) noteOrphan(id string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.orphans == nil {
+		l.orphans = map[string]bool{}
+	}
+	l.orphans[id] = true
+}
+
+// markOrphans makes sure every attempt whose Begin failed in this process is
+// being settled.
+func (l *Ledger) markOrphans() error {
+	l.mu.Lock()
+	ids := make([]string, 0, len(l.orphans))
+	for id := range l.orphans {
+		ids = append(ids, id)
+	}
+	l.mu.Unlock()
+	for _, id := range ids {
+		_, err := l.mine(id, func(x *Attempt) error {
+			if !x.Settling {
+				x.Settling = true
+				if x.Outcome == "" {
+					x.Outcome = "begin failed"
+				}
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		l.mu.Lock()
+		delete(l.orphans, id)
+		l.mu.Unlock()
+	}
+	return nil
 }
 
 // Created records that the backend created the instance, with its own ID if it
