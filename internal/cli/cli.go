@@ -258,6 +258,12 @@ func add(ctx context.Context, args []string, d Deps) error {
 			return err
 		}
 		i := s.FindID("github", info.ID)
+		// Admitted again on what the file holds now, under its lock: an
+		// opt-in read before may since have gone with its entry.
+		optIn := p.public || (i >= 0 && s.Repos[i].Public)
+		if _, err := policy.Admit(info, optIn); err != nil {
+			return err
+		}
 		if i < 0 {
 			s.Repos = append(s.Repos, config.Repo{Name: info.Repo.String(), ID: info.ID, Forge: "github"})
 			i, added = len(s.Repos)-1, true

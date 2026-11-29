@@ -194,7 +194,8 @@ func LoadServed(fsy fsys.FS, dir string) (*Served, error) {
 		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 			dest, _ := os.Readlink(path)
 			return nil, &UnreadableError{Path: path, Err: err,
-				Reason: fmt.Sprintf("it is a link to %s, which can't be reached", dest)}
+				Reason: fmt.Sprintf("it is a link to %s, which can't be reached: if the list is new, create "+
+					"that file with the one line 'format = %d'; otherwise bring its disk back, or remove the link", dest, Format)}
 		}
 		return &Served{Format: Format}, nil
 	}

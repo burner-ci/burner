@@ -3,6 +3,7 @@
 package forge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -89,5 +90,92 @@ type RepoInfo struct {
 	ApprovalSetting       string
 }
 
+// ErrNoQueue is a queue the forge no longer has: deleted, by burner or by hand.
+var ErrNoQueue = errors.New("the forge has no such queue")
+
 // ErrNoRepo is a repository that doesn't exist, or that the credential can't see.
 var ErrNoRepo = errors.New("no such repository, or the credential can't see it")
+
+// Queue is a forge's group of interchangeable runners that serves a label: a
+// GitHub runner scale set. Any idle runner of a queue may take any of its jobs.
+type Queue struct {
+	ID     int
+	Name   string
+	Labels []string // every label it has; it has no other
+}
+
+// Stats is what the forge counts for a queue. Assigned counts jobs waiting and
+// jobs running alike: the engine subtracts what its ledger already supplies.
+type Stats struct {
+	Available, Acquired, Assigned, Running int
+	Registered, Busy, Idle                 int
+}
+
+// EventKind is what an Event says.
+type EventKind int
+
+const (
+	// EventStats: the forge's counts. Fresh is set on the first of a session
+	// (after any reconnect), when what was missed must be made up from them.
+	EventStats EventKind = iota + 1
+	EventJobAssigned
+	EventJobStarted // can come late: up to one long poll after the job started
+	EventJobEnded
+	EventDisconnected // the forge stopped answering; Err says why
+	EventSessionHeld  // another session holds the queue (a dead listener's, for a while)
+)
+
+// Event is one thing a queue's watcher learned.
+type Event struct {
+	Kind          EventKind
+	Stats         Stats
+	Fresh         bool
+	RunnerName    string
+	RunnerID      int64
+	JobID         string
+	Result        string // EventJobEnded: succeeded, failed, canceled, ...
+	WorkflowRunID int64
+	Labels        []string
+	Err           error
+}
+
+// OneJobRunner is a runner the forge registered for one job. Secret is what
+// starts it, and is a credential until the runner used it.
+type OneJobRunner struct {
+	ID     int64
+	Name   string
+	Secret string
+}
+
+// RunnerInfo is a registered runner, as the forge lists it.
+type RunnerInfo struct {
+	ID     int64
+	Name   string
+	Status string // online, offline
+	Busy   bool
+}
+
+// Forge is a forge's part in the lifecycle (section 5). The github package
+// implements it with scale sets; forgetest has a fake that behaves as GitHub
+// was seen to.
+type Forge interface {
+	Check(ctx context.Context, r Repo) (RepoInfo, error)
+	// Queue makes sure the repo has a queue of that name with exactly those
+	// labels, and returns it.
+	Queue(ctx context.Context, r Repo, name string, labels []string) (Queue, error)
+	DeleteQueue(ctx context.Context, r Repo, id int) error
+	// Watch tells a queue's events until ctx ends, or the queue is gone
+	// (ErrNoQueue). capacity is asked before every poll and after every
+	// message: it is the most jobs the forge may have assigned to this queue at
+	// once, running ones included, not its free room. GitHub assigns while its
+	// count of the queue's assigned jobs is below it (seen on 2026-11-29: two
+	// jobs queued, two assigned at capacity 2, one at capacity 1). For a queue
+	// in a pool, it is the queue's attempts that are starting or running (not
+	// ones that only owe cleanup) plus the pool's free places.
+	Watch(ctx context.Context, r Repo, q Queue, owner string, capacity func() int, events chan<- Event) error
+	NewRunner(ctx context.Context, r Repo, queueID int, name string) (OneJobRunner, error)
+	Runners(ctx context.Context, r Repo) ([]RunnerInfo, error)
+	FindRunner(ctx context.Context, r Repo, name string) (int64, bool, error)
+	// RemoveRunner: gone already is success; a runner with a job isn't removed.
+	RemoveRunner(ctx context.Context, r Repo, id int64) error
+}

@@ -45,6 +45,11 @@ func (c *Client) client() *http.Client {
 	}
 	base, _ := url.Parse(c.Base)
 	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// Go would follow a redirected DELETE as a GET, and its 200 would read
+		// as the removal done: only reads follow a redirect.
+		if m := via[0].Method; m != http.MethodGet && m != http.MethodHead {
+			return fmt.Errorf("GitHub redirected a %s; burner doesn't follow it", m)
+		}
 		if base == nil || req.URL.Scheme != base.Scheme || req.URL.Host != base.Host {
 			return fmt.Errorf("%w (%s)", ErrOtherHost, req.URL.Host)
 		}
@@ -82,13 +87,31 @@ var errNotFound = errors.New("GitHub answered 404")
 // checked to be JSON of the expected shape by the caller: an error page can
 // look like an answer.
 func (c *Client) get(ctx context.Context, path string, v any) error {
+	return c.request(ctx, http.MethodGet, path, v)
+}
+
+// request is one call to the API. v is nil for a call that answers nothing
+// (204).
+func (c *Client) request(ctx context.Context, method, path string, v any) error {
 	tok, err := c.Token(ctx)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(c.Base, "/")+path, nil)
+	// The token goes to the API's own scheme and host, whatever path is
+	// asked: a path is an absolute one, and what it makes is checked.
+	base, err := url.Parse(c.Base)
 	if err != nil {
 		return err
+	}
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return fmt.Errorf("%q is not a path of GitHub's API", path)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(c.Base, "/")+path, nil)
+	if err != nil {
+		return err
+	}
+	if req.URL.Scheme != base.Scheme || req.URL.Host != base.Host || req.URL.User != nil {
+		return fmt.Errorf("%w (%s)", ErrOtherHost, req.URL.Host)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -105,6 +128,8 @@ func (c *Client) get(ctx context.Context, path string, v any) error {
 	}
 	switch {
 	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusNoContent && v == nil:
+		return nil
 	case resp.StatusCode == http.StatusNotFound:
 		return errNotFound
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -121,6 +146,9 @@ func (c *Client) get(ctx context.Context, path string, v any) error {
 			m.Message = http.StatusText(resp.StatusCode)
 		}
 		return &apiError{Status: resp.StatusCode, Message: m.Message}
+	}
+	if v == nil {
+		return nil
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		return fmt.Errorf("GitHub's answer to %s is not JSON (%q)", path, ct)
@@ -219,6 +247,9 @@ func (c *Client) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error
 	if !info.Admin {
 		return info, nil // the rest needs admin; the policy refuses anyway
 	}
+	// The settings of this repo, by its ID: by name, a rename and another repo
+	// taking the name in between would give that repo's settings.
+	base = fmt.Sprintf("/repositories/%d", info.ID)
 	var actions struct {
 		Enabled *bool `json:"enabled"`
 	}

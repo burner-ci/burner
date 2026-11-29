@@ -66,6 +66,10 @@ const (
 
 const base = "/repos/octo/demo"
 
+// byID is where the repo's settings are asked, once its ID is known: by name,
+// a rename in between would give another repo's settings.
+const byID = "/repositories/1476798691"
+
 func setup(t *testing.T, answers map[string]answer) (*Client, *fakeGitHub) {
 	t.Helper()
 	f := &fakeGitHub{answers: answers}
@@ -83,7 +87,7 @@ func ok(body string) answer { return answer{status: 200, body: body} }
 func TestCheckPrivate(t *testing.T) {
 	c, f := setup(t, map[string]answer{
 		base:                          ok(repoJSON("Octo/Demo", "private", true)),
-		base + "/actions/permissions": ok(actionsJSON),
+		byID + "/actions/permissions": ok(actionsJSON),
 	})
 	info, err := c.Check(context.Background(), demo)
 	if err != nil {
@@ -107,8 +111,8 @@ func TestCheckPrivate(t *testing.T) {
 func TestCheckPublicAsSeen(t *testing.T) {
 	c, _ := setup(t, map[string]answer{
 		base:                          ok(repoJSON("octo/demo", "public", true)),
-		base + "/actions/permissions": ok(actionsJSON),
-		base + "/actions/permissions/fork-pr-contributor-approval": ok(approvalJSON),
+		byID + "/actions/permissions": ok(actionsJSON),
+		byID + "/actions/permissions/fork-pr-contributor-approval": ok(approvalJSON),
 	})
 	info, err := c.Check(context.Background(), demo)
 	if err != nil || info.ApprovalSetting != ApprovalFirstTime || info.ApprovalForAllOutside {
@@ -119,8 +123,8 @@ func TestCheckPublicAsSeen(t *testing.T) {
 // GitHub reports an internal repo as private too.
 func TestCheckInternal(t *testing.T) {
 	c, _ := setup(t, map[string]answer{
-		base:                          ok(`{"id":7,"full_name":"octo/demo","private":true,"visibility":"internal","permissions":{"admin":true}}`),
-		base + "/actions/permissions": ok(actionsJSON),
+		base:                                  ok(`{"id":7,"full_name":"octo/demo","private":true,"visibility":"internal","permissions":{"admin":true}}`),
+		"/repositories/7/actions/permissions": ok(actionsJSON),
 	})
 	info, err := c.Check(context.Background(), demo)
 	if err != nil || info.Visibility != forge.Internal {
@@ -181,8 +185,8 @@ func TestCheckPublicApproval(t *testing.T) {
 	} {
 		c, _ := setup(t, map[string]answer{
 			base:                          ok(repoJSON("octo/demo", "public", true)),
-			base + "/actions/permissions": ok(`{"enabled":true}`),
-			base + "/actions/permissions/fork-pr-contributor-approval": ok(`{"approval_policy":"` + policy + `"}`),
+			byID + "/actions/permissions": ok(`{"enabled":true}`),
+			byID + "/actions/permissions/fork-pr-contributor-approval": ok(`{"approval_policy":"` + policy + `"}`),
 		})
 		info, err := c.Check(context.Background(), demo)
 		if err != nil || info.Visibility != forge.Public || info.ApprovalForAllOutside != all || info.ApprovalSetting != policy {
@@ -222,10 +226,10 @@ func TestCheckErrors(t *testing.T) {
 		"odd visibility": {map[string]answer{base: ok(`{"id":7,"full_name":"octo/demo","private":true,"visibility":"secret","permissions":{"admin":true}}`)}, nil, "unknown visibility"},
 		"contradiction":  {map[string]answer{base: ok(`{"id":7,"full_name":"octo/demo","private":false,"visibility":"private","permissions":{"admin":true}}`)}, nil, "contradicts"},
 		"actions shape": {map[string]answer{base: ok(repoJSON("octo/demo", "private", true)),
-			base + "/actions/permissions": ok(`{}`)}, nil, "enabled"},
+			byID + "/actions/permissions": ok(`{}`)}, nil, "enabled"},
 		"approval unknown": {map[string]answer{base: ok(repoJSON("octo/demo", "public", true)),
-			base + "/actions/permissions":                              ok(`{"enabled":true}`),
-			base + "/actions/permissions/fork-pr-contributor-approval": ok(`{"approval_policy":"everyone"}`)}, nil, "unknown approval"},
+			byID + "/actions/permissions":                              ok(`{"enabled":true}`),
+			byID + "/actions/permissions/fork-pr-contributor-approval": ok(`{"approval_policy":"everyone"}`)}, nil, "unknown approval"},
 		"not json": {map[string]answer{base: ok(`{"full_name":`)}, nil, "doesn't parse"},
 	}
 	for name, c := range cases {
@@ -270,7 +274,7 @@ func TestTokenNotSentOverAnotherScheme(t *testing.T) {
 func TestSettings404IsNotNoRepo(t *testing.T) {
 	for _, answers := range []map[string]answer{
 		{base: ok(repoJSON("octo/demo", "private", true))},                                                // Actions settings 404
-		{base: ok(repoJSON("octo/demo", "public", true)), base + "/actions/permissions": ok(actionsJSON)}, // approval 404
+		{base: ok(repoJSON("octo/demo", "public", true)), byID + "/actions/permissions": ok(actionsJSON)}, // approval 404
 	} {
 		c, _ := setup(t, answers)
 		_, err := c.Check(context.Background(), demo)

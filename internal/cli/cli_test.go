@@ -444,3 +444,19 @@ func TestUsage(t *testing.T) {
 	}
 	e.must(0, "help")
 }
+
+// A public repo's opt-in that goes, with its entry, while an add without
+// --public waits on GitHub: the add is admitted on what the file holds when it
+// writes, and refused.
+func TestAddAdmitsUnderTheLock(t *testing.T) {
+	e := newEnv(t)
+	e.must(0, "add", "octo/open", "--public")
+	e.gh.onCheck = func() { e.must(0, "remove", "octo/open") } // another shell, meanwhile
+	_, errOut := e.must(1, "add", "octo/open")
+	if !strings.Contains(errOut, "--public") {
+		t.Fatalf("refused, but not for the opt-in: %s", errOut)
+	}
+	if s := e.served(); s.FindID("github", 20) >= 0 {
+		t.Fatalf("served again without its opt-in: %+v", s.Repos)
+	}
+}
