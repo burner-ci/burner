@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -51,19 +52,37 @@ echo "ended by itself" >> "$HOME/listener.log"
 
 // supervised starts superviseScript as VMPal starts a command: in a process
 // group of its own, which ending the command kills.
-func supervised(t *testing.T, home, name, in string, command ...string) (*exec.Cmd, *bytes.Buffer) {
+func supervised(t *testing.T, home, name, in string, command ...string) (*exec.Cmd, *lockedBuffer) {
 	t.Helper()
 	args := append([]string{"-c", superviseScript, "burner-exec", name, in, RunnerDir}, command...)
 	cmd := exec.Command("/bin/sh", args...)
 	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
 	cmd.Dir = home
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
+	out := &lockedBuffer{}
+	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	return cmd, &out
+	return cmd, out
+}
+
+// lockedBuffer is a command's output, read while the command still writes it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func exitOf(err error) int {
