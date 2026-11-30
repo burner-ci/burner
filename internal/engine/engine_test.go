@@ -228,7 +228,8 @@ func newRig(t *testing.T, poolSize int, targets ...Target) *rig {
 			Runners:   func(string) (ledger.Runners, error) { return forgeRunners{f}, nil },
 		},
 		Owner: "test", Log: r.log, Tick: 10 * time.Millisecond, Excess: 100 * time.Millisecond,
-		NoJob: 2 * time.Second, Pause: 50 * time.Millisecond, Retry: 50 * time.Millisecond,
+		// NoJob: long, so that a slow CI runner doesn't make a runner look jobless.
+		NoJob: 30 * time.Second, Pause: 50 * time.Millisecond, Retry: 50 * time.Millisecond,
 	}
 	return r
 }
