@@ -965,7 +965,11 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 	}()
 	jobLines := 0
 	lines := &lineWriter{fn: func(l string) {
-		if e.c.JobLog != nil && jobLines < 2000 {
+		// The runner's own lines, not its trace (it prints each twice, the
+		// second as "[RUNNER … ] WRITE LINE"), at most 300 a job: burner's
+		// lines mustn't drown in them.
+		if e.c.JobLog != nil && jobLines < 300 && !strings.HasPrefix(strings.TrimSpace(l), "[RUNNER ") &&
+			!strings.HasPrefix(strings.TrimSpace(l), "[WORKER ") {
 			jobLines++
 			e.c.JobLog(a.Handle, l)
 		}
