@@ -54,16 +54,42 @@ func TestMachineFixedOnce(t *testing.T) {
 
 func TestTargets(t *testing.T) {
 	served := &config.Served{Repos: []config.Repo{
-		{Name: "octo/demo", ID: 42, Forge: "github", Envs: []string{"linux", "macos"}, Public: true},
+		{Name: "octo/demo", ID: 42, Forge: "github", Envs: []string{"linux", "linux-vm", "macos"}, Public: true, LocalNetwork: true},
+		{Name: "octo/unasked", ID: 43, Forge: "github", Envs: []string{"macos"}},
 	}}
 	var out bytes.Buffer
-	ts := Targets(served, "m1", "arm64", &out)
-	if len(ts) != 1 || ts[0].Queue != "burner-linux-m1" || ts[0].RepoID != 42 || !ts[0].Public ||
-		strings.Join(ts[0].Labels, ",") != "burner-linux,self-hosted,Linux,ARM64" || ts[0].Pool != "containers" {
+	ts := Targets(served, "m1", "darwin", "arm64", &out)
+	if len(ts) != 3 {
 		t.Fatalf("%+v", ts)
 	}
-	if !strings.Contains(out.String(), "macos environment isn't built yet") {
+	if ts[0].Queue != "burner-linux-m1" || ts[0].RepoID != 42 || !ts[0].Public || ts[0].Kind != "linux" ||
+		strings.Join(ts[0].Labels, ",") != "burner-linux,self-hosted,Linux,ARM64" || ts[0].Pool != "containers" || ts[0].HandlePrefix != "burner-linux" {
+		t.Fatalf("%+v", ts[0])
+	}
+	// The scale set of a linux-vm isn't named as a machine "vm-…"'s linux one.
+	if ts[1].Queue != "burner-linuxvm-m1" || ts[1].Kind != "linux-vm" || ts[1].Pool != "linux-vm" || ts[1].HandlePrefix != "burner-linux-vm" ||
+		strings.Join(ts[1].Labels, ",") != "burner-linux-vm,self-hosted,Linux,ARM64" {
+		t.Fatalf("%+v", ts[1])
+	}
+	if ts[2].Queue != "burner-macos-m1" || ts[2].Kind != "macos" || ts[2].Pool != "macos" || ts[2].HandlePrefix != "burner-macos" ||
+		strings.Join(ts[2].Labels, ",") != "burner-macos,self-hosted,macOS,ARM64" {
+		t.Fatalf("%+v", ts[2])
+	}
+	// A repo whose owner didn't say yes to a VM job's network isn't served
+	// on a VM, and is told why.
+	if !strings.Contains(out.String(), "octo/unasked: its macos jobs aren't served") {
 		t.Fatal(out.String())
+	}
+	// VM jobs need a Mac; macOS ones an Apple Silicon Mac.
+	out.Reset()
+	if ts := Targets(served, "m1", "linux", "amd64", &out); len(ts) != 1 || ts[0].Kind != "linux" || ts[0].Labels[3] != "X64" {
+		t.Fatalf("%+v", ts)
+	}
+	if !strings.Contains(out.String(), "linux-vm jobs need a Mac with VMPal") {
+		t.Fatal(out.String())
+	}
+	if ts := Targets(served, "m1", "darwin", "amd64", io.Discard); len(ts) != 2 {
+		t.Fatalf("%+v", ts)
 	}
 }
 
@@ -106,9 +132,16 @@ func TestMachinePersisted(t *testing.T) {
 // Settling goes to Docker and GitHub only; another backend or forge is
 // refused, and its attempt stays owed.
 func TestSettlersRoute(t *testing.T) {
-	s := Settlers(fakeInstances{}, github.NewForge())
+	s := Settlers(fakeInstances{}, nil, github.NewForge())
 	if _, err := s.Instances("docker"); err != nil {
 		t.Fatal(err)
+	}
+	// A machine without VMPal settles no VM; one with it does.
+	if _, err := s.Instances("vmpal"); err == nil {
+		t.Error("a VM routed where there is no VMPal")
+	}
+	if i, err := Settlers(fakeInstances{}, fakeInstances{}, github.NewForge()).Instances("vmpal"); err != nil || i == nil {
+		t.Error("no VM backend where there is VMPal", err)
 	}
 	if _, err := s.Runners("github"); err != nil {
 		t.Fatal(err)

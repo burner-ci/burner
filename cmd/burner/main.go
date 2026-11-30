@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +21,7 @@ import (
 	"github.com/burner-ci/burner/internal/api"
 	"github.com/burner-ci/burner/internal/cli"
 	"github.com/burner-ci/burner/internal/config"
+	"github.com/burner-ci/burner/internal/disk"
 	"github.com/burner-ci/burner/internal/env/docker"
 	"github.com/burner-ci/burner/internal/forge/github"
 	"github.com/burner-ci/burner/internal/fsys"
@@ -34,7 +35,9 @@ import (
 var version = "dev"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// A closed terminal ends a command as Ctrl-C does: what it had under way
+	// (env check's clone) is cleaned up, not left.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	// A second Ctrl-C stops burner at once: the ledger has what is owed.
 	go func() {
@@ -68,7 +71,25 @@ func main() {
 		Host:       host(dir, state),
 		Tokens:     token.Default(dir),
 		ReadSecret: func(prompt io.Writer) (string, error) { return token.ReadSecret(ctx, os.Stdin, prompt) },
+		Ask:        ask,
 	}))
+}
+
+// ask asks the person at the terminal, and reads the line they type. With no
+// terminal on standard input there is nobody to ask: a script's input, or
+// none, is never taken for an answer.
+func ask(question string) (string, bool) {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return "", false
+	}
+	fmt.Fprint(os.Stdout, question)
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		fmt.Fprintln(os.Stdout)
+		return "", false
+	}
+	return line, true
 }
 
 // local is the service commands' client of the running burner, and what they
@@ -110,19 +131,45 @@ func local(configDir, stateDir string) cli.Service {
 			// The newest runner; or, when GitHub or the registry can't be
 			// asked, the one burner used last.
 			var out []api.Check
-			template := ""
+			settings, err := config.LoadSettings(fsys.OS{}, configDir)
+			if err != nil {
+				return []api.Check{{Name: "config", Detail: err.Error()}}
+			}
+			served, err := config.LoadServed(fsys.OS{}, configDir)
+			if err != nil {
+				return []api.Check{{Name: "config", Detail: err.Error()}}
+			}
+			w := serve.CheckWith{Settings: settings, Served: served, VMPal: serve.VMCLI(), Runners: serve.LastTarballs(stateDir),
+				Docker: docker.New(docker.Options{MinFree: uint64(settings.Disk.MinFree(config.EnvLinux)) * disk.GB})}
 			rel, err := runner.Latest(ctx, github.New())
 			if err == nil {
-				template, err = runner.Images{Base: runner.Registry}.Image(ctx, rel.Version)
+				// The runner's files for the VM kinds that have a template,
+				// as burner run would have them.
+				var kinds []string
+				for _, k := range serve.VMKinds {
+					if settings.Templates.Name(k) != "" {
+						kinds = append(kinds, k)
+					}
+				}
+				w.Runners = serve.FetchTarballs(ctx, rel, stateDir, kinds)
+				w.Template, err = runner.Images{Base: runner.Registry}.Image(ctx, rel.Version)
 			}
 			if err != nil {
 				detail := "the newest runner can't be asked for: " + err.Error()
 				if img := serve.LastRunner(stateDir); img != "" {
-					template, detail = img, detail+"; checked with the one burner used last"
+					w.Template, detail = img, detail+"; checked with the one burner used last"
 				}
 				out = append(out, api.Check{Name: "runner", Detail: detail})
 			}
-			return append(out, serve.EnvCheck(ctx, docker.New(docker.Options{}), template)...)
+			// A template is checked in a clone, which is an attempt of the
+			// ledger like a job's: what a check cut short leaves, burner's
+			// next start settles.
+			if self, err := ledger.Self(); err == nil {
+				if l, err := ledger.Init(stateDir, ledger.Options{Self: self}); err == nil {
+					w.Ledger, w.Settlers = l, serve.Settlers(w.Docker, serve.VMSettler(w.VMPal, nil), github.NewForge())
+				}
+			}
+			return append(out, serve.EnvCheck(ctx, w)...)
 		},
 		Doctor: func(ctx context.Context) []api.Check { return serve.Doctor(ctx, configDir, stateDir) },
 	}
@@ -135,6 +182,7 @@ func host(configDir, stateDir string) cli.Host {
 		Manager:   m,
 		ConfigSum: func() string { return serve.ConfigSum(configDir) },
 		StopTotal: func(name string) time.Duration { return serve.StopBudget(name).Total() },
+		Kept:      func(ctx context.Context) []string { return serve.Kept(ctx, stateDir) },
 		Forget: func(ctx context.Context) ([]string, error) {
 			b, err := os.ReadFile(filepath.Join(stateDir, "machine"))
 			if errors.Is(err, os.ErrNotExist) {
@@ -150,7 +198,7 @@ func host(configDir, stateDir string) cli.Host {
 			f := github.NewForge()
 			var gone []string
 			var errs []error
-			for _, t := range serve.Targets(served, machine, runtime.GOARCH, io.Discard) {
+			for _, t := range serve.Targets(served, machine, runtime.GOOS, runtime.GOARCH, io.Discard) {
 				found, err := f.RemoveQueue(ctx, t.Repo, t.Queue)
 				switch {
 				case err != nil:
@@ -177,12 +225,8 @@ func host(configDir, stateDir string) cli.Host {
 			if _, err := config.LoadSettings(fsys.OS{}, configDir); err != nil {
 				return err
 			}
-			linux := false
-			for _, r := range served.Repos {
-				linux = linux || slices.Contains(r.Envs, config.EnvLinux)
-			}
-			if !linux {
-				return errors.New("no repository is served on linux here: burner add one first")
+			if len(serve.Targets(served, "m", runtime.GOOS, runtime.GOARCH, io.Discard)) == 0 {
+				return errors.New("no repository is served here: burner add one first")
 			}
 			if _, _, err := token.Default(configDir).Get(ctx); err != nil {
 				return err

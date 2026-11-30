@@ -287,3 +287,61 @@ func TestAttentionCommand(t *testing.T) {
 		t.Fatalf("a command by name accepted: %v", err)
 	}
 }
+
+// The templates and the room an instance needs are settings of config.toml.
+func TestTemplatesAndDisk(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, SettingsFile), []byte("format = 1\n"+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := LoadSettings(fsys.OS{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Templates.Name(EnvMacOS) != "" || s.Disk.MinFree(EnvMacOS) != DefaultDiskMacOSVMs || s.Disk.MinFree(EnvLinux) != DefaultDiskContainers {
+		t.Fatalf("defaults: %+v", s)
+	}
+	write("[templates]\nmacos = \"golden mac\"\nlinux-vm = \"golden-linux\"\n[disk]\nmacos = 40\ncontainers = 0\n")
+	s, err = LoadSettings(fsys.OS{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Templates.Name(EnvMacOS) != "golden mac" || s.Templates.Name(EnvLinuxVM) != "golden-linux" || s.Templates.Name(EnvLinux) != "" {
+		t.Fatalf("templates: %+v", s.Templates)
+	}
+	if s.Disk.MinFree(EnvMacOS) != 40 || s.Disk.MinFree(EnvLinux) != 0 || s.Disk.MinFree(EnvLinuxVM) != DefaultDiskLinuxVMs {
+		t.Fatalf("disk: %+v", s.Disk)
+	}
+	for _, bad := range []string{
+		"[templates]\nmacos = \" padded\"\n", "[templates]\nmacos = \"a\\nb\"\n", "[templates]\nmacos = \"x\"\nlinux-vm = \"x\"\n",
+		"[templates]\nwindows = \"x\"\n", "[disk]\nmacos = -1\n", "[disk]\nmacos = \"lots\"\n",
+	} {
+		write(bad)
+		var ue *UnreadableError
+		if _, err := LoadSettings(fsys.OS{}, dir); !errors.As(err, &ue) {
+			t.Errorf("%q was taken: %v", bad, err)
+		}
+	}
+	if PoolOf(EnvLinux) != "containers" || PoolOf(EnvMacOS) != "macos" || !IsVM(EnvLinuxVM) || IsVM(EnvLinux) {
+		t.Fatal("pools")
+	}
+}
+
+// The yes to a VM job's network is kept with the repo.
+func TestLocalNetworkKept(t *testing.T) {
+	dir := t.TempDir()
+	err := UpdateServed(fsys.OS{}, dir, func(s *Served) error {
+		s.Repos = append(s.Repos, Repo{Name: "o/r", ID: 7, Forge: "github", Envs: []string{EnvMacOS}, LocalNetwork: true})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadServed(fsys.OS{}, dir)
+	if err != nil || len(s.Repos) != 1 || !s.Repos[0].LocalNetwork {
+		t.Fatalf("%+v %v", s, err)
+	}
+}

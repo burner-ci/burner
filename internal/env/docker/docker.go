@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/burner-ci/burner/internal/disk"
 	"github.com/burner-ci/burner/internal/env"
 )
 
@@ -110,6 +111,12 @@ type Options struct {
 	StopGrace time.Duration
 	// Docker runs the docker CLI; nil is the real one.
 	Docker Runner
+	// MinFree is the room a job's container needs on the disk Docker keeps
+	// its containers on, in bytes: with less, Ready fails, and no instance is
+	// made (section 6). 0 doesn't ask.
+	MinFree uint64
+	// Free says how much room that disk has; nil asks Docker.
+	Free func(ctx context.Context) (uint64, error)
 
 	// noIPv6Sysctl leaves IPv6 on in the holder, for the test that proves no
 	// job starts then.
@@ -331,9 +338,9 @@ func checkTemplate(t string) error {
 	return nil
 }
 
-// Ready says why the template can't take a job: Docker not answering, the
-// runner image missing and not to be had, the holder image not buildable.
-func (d *Docker) Ready(ctx context.Context, template string) error {
+// Have makes sure the runner image is here, pulling it when it isn't: by its
+// digest, which Docker checks what it gets against.
+func (d *Docker) Have(ctx context.Context, template string) error {
 	if err := checkTemplate(template); err != nil {
 		return err
 	}
@@ -344,10 +351,21 @@ func (d *Docker) Ready(ctx context.Context, template string) error {
 		if !notFound(err, "image", template) {
 			return err
 		}
-		// Pulled by digest: Docker checks what it gets against it.
 		if _, err := d.run(ctx, "pull", "--quiet", template); err != nil {
 			return fmt.Errorf("the runner image %s can't be had: %w", template, err)
 		}
+	}
+	return nil
+}
+
+// Ready says why the template can't take a job: Docker not answering, the
+// runner image missing and not to be had, the holder image not buildable.
+func (d *Docker) Ready(ctx context.Context, template string) error {
+	if err := checkTemplate(template); err != nil {
+		return err
+	}
+	if err := d.Have(ctx, template); err != nil {
+		return err
 	}
 	d.mu.Lock()
 	d.holderID = "" // asked again: it may have been removed since
@@ -366,7 +384,59 @@ func (d *Docker) Ready(ctx context.Context, template string) error {
 			return err
 		}
 	}
+	return d.room(ctx)
+}
+
+// room is the full disk of section 6: no container is made when the disk
+// Docker keeps them on has less than MinFree left.
+func (d *Docker) room(ctx context.Context) error {
+	if d.o.MinFree == 0 {
+		return nil
+	}
+	free := d.o.Free
+	if free == nil {
+		free = d.free
+	}
+	n, err := free(ctx)
+	if err != nil {
+		return &env.NotReady{Key: "disk", Cause: "Docker doesn't say how full its disk is: " + err.Error(),
+			Remedy: "burner doctor checks Docker; its jobs wait meanwhile"}
+	}
+	if n < d.o.MinFree {
+		return &env.NotReady{Key: "disk", Cause: fmt.Sprintf("Docker's disk has %s left, and a job's container needs %s",
+			disk.Words(n), disk.Words(d.o.MinFree)),
+			Remedy: "free some room on it (docker system df says what takes it; docker image prune and docker builder prune " +
+				"give it back), or lower disk.containers in config.toml; its jobs wait meanwhile"}
+	}
 	return nil
+}
+
+// free asks how much room the disk containers are written to has left. That
+// disk is the daemon's, which on a Mac is inside Docker's own VM: so it is
+// asked from inside a container, the holder's image with no network, which
+// reads its own root's file system and is removed as it ends.
+func (d *Docker) free(ctx context.Context) (uint64, error) {
+	id, err := d.holder(ctx)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out, err := d.run(ctx, "run", "--rm", "--network", "none", "--label", LabelRole+"=probe", "--entrypoint", "df", id, "-Pk", "/")
+	if err != nil {
+		return 0, err
+	}
+	// Filesystem 1024-blocks Used Available Capacity Mounted on
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	fields := strings.Fields(lines[len(lines)-1])
+	if len(lines) < 2 || len(fields) < 6 {
+		return 0, fmt.Errorf("df in a container answered %q", printable(out))
+	}
+	kb, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("df in a container answered %q", printable(out))
+	}
+	return kb * 1024, nil
 }
 
 // holder finds the holder image and remembers its ID: the holder runs by that

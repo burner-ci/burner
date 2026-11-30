@@ -52,6 +52,14 @@ type fakeEnv struct {
 	destroyNeedsCtx bool
 	templates       []string // what each Create was given
 	extraLines      []string // the runner prints these too, after listening
+	// createWait: Create returns only once it is closed (a VM slow to make)
+	createWait chan struct{}
+	// startErr: Start fails with it, the instance made
+	startErr error
+	// createErr: Create fails with it, and makes nothing
+	createErr error
+	destroys  []string // the handles Destroy was asked for
+	os        string   // the profile's OS; empty is Linux
 }
 
 func newFakeEnv(t *testing.T, f *forgetest.Fake) *fakeEnv {
@@ -66,9 +74,22 @@ func (e *fakeEnv) Ready(context.Context, string) error {
 	defer e.mu.Unlock()
 	return e.readyErr
 }
-func (e *fakeEnv) Create(_ context.Context, template, handle string) (string, error) {
+func (e *fakeEnv) Create(ctx context.Context, template, handle string) (string, error) {
+	e.mu.Lock()
+	wait := e.createWait
+	e.mu.Unlock()
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.createErr != nil {
+		return "", e.createErr
+	}
 	e.templates = append(e.templates, template)
 	e.live[handle] = true
 	e.kill[handle] = make(chan struct{})
@@ -81,13 +102,18 @@ func (e *fakeEnv) Find(_ context.Context, handle string) (bool, error) {
 	defer e.mu.Unlock()
 	return e.live[handle], nil
 }
-func (e *fakeEnv) Start(context.Context, string) error { return nil }
+func (e *fakeEnv) Start(context.Context, string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.startErr
+}
 func (e *fakeEnv) Destroy(ctx context.Context, handle, _ string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.destroyNeedsCtx && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	e.destroys = append(e.destroys, handle)
 	if e.live[handle] {
 		delete(e.live, handle)
 		close(e.kill[handle])
@@ -624,7 +650,7 @@ func TestNoPlaceBeforeTheChecks(t *testing.T) {
 	r.cfg.Pause = time.Hour
 	r.start()
 	r.f.AddJob(repo, "burner-linux")
-	r.until("told", func() bool { return strings.Contains(r.log.String(), "the template isn't ready") })
+	r.until("told", func() bool { return strings.Contains(r.log.String(), "environment isn't ready: disk full") })
 	if n, _ := r.l.PoolUsage("containers"); n != 0 {
 		t.Fatalf("%d places held for an attempt that never made an instance", n)
 	}
@@ -964,21 +990,44 @@ func TestCountsRightAtOnce(t *testing.T) {
 }
 
 type fakeAttention struct {
-	mu    sync.Mutex
-	items map[string]string
-	log   []string
+	mu       sync.Mutex
+	items    map[string]string
+	remedies map[string]string
+	log      []string
 }
 
-func (a *fakeAttention) Raise(key, cause, _ string) {
+func (a *fakeAttention) Raise(key, cause, remedy string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.items == nil {
-		a.items = map[string]string{}
+		a.items, a.remedies = map[string]string{}, map[string]string{}
 	}
 	if _, ok := a.items[key]; !ok {
 		a.log = append(a.log, "+"+key)
 	}
-	a.items[key] = cause
+	a.items[key], a.remedies[key] = cause, remedy
+}
+
+func (a *fakeAttention) item(key string) (cause, remedy string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.items[key], a.remedies[key]
+}
+
+func (a *fakeAttention) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.items)
+}
+
+func (a *fakeAttention) keys() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var ks []string
+	for k := range a.items {
+		ks = append(ks, k)
+	}
+	return ks
 }
 
 func (a *fakeAttention) Clear(key string) {
@@ -1059,7 +1108,7 @@ func TestNewTemplateAndJobLines(t *testing.T) {
 	r.start()
 	j := r.f.AddJob(repo, "burner-linux")
 	r.until("runs", func() bool { return r.job(0).State == forgetest.Running })
-	r.en.SetTemplate("img@sha256:" + strings.Repeat("c", 64))
+	r.en.SetTemplate("", "img@sha256:"+strings.Repeat("c", 64))
 	r.f.Finish(j.ID, "succeeded")
 	r.until("gone", func() bool { return r.ledgerEmpty() })
 	r.f.AddJob(repo, "burner-linux")
@@ -1329,4 +1378,261 @@ func TestDrainWaiting(t *testing.T) {
 		live, _, _ := r.env.counts()
 		return live == 0 && r.ledgerEmpty() && r.noRunners()
 	})
+}
+
+// rigKinds is a rig with two kinds, each with its own fake environment and
+// pool: containers and macOS VMs.
+func rigKinds(t *testing.T) (*rig, *fakeEnv, *fakeEnv) {
+	mac := Target{Repo: repo, RepoID: 42, Queue: "burner-macos-m", Labels: []string{"burner-macos", "self-hosted", "macOS", "ARM64"},
+		Pool: "macos", HandlePrefix: "burner-macos", Kind: "macos"}
+	lin := target1
+	lin.Kind = "linux"
+	r := newRig(t, 1, lin, mac)
+	vm := newFakeEnv(t, r.f)
+	r.cfg.Kinds = map[string]Kind{
+		"linux": {Env: r.env, Backend: "docker", Template: r.cfg.Template},
+		"macos": {Env: vm, Backend: "vmpal", Template: "golden-mac"},
+	}
+	r.cfg.Env, r.cfg.Backend, r.cfg.Template = nil, "", ""
+	r.cfg.Settlers.Instances = func(b string) (ledger.Instances, error) {
+		switch b {
+		case "docker":
+			return r.env, nil
+		case "vmpal":
+			return vm, nil
+		}
+		return nil, fmt.Errorf("no backend %q", b)
+	}
+	return r, r.env, vm
+}
+
+// A container job and a VM job at the same time, each in its own
+// environment and its own pool (step 6, case 6).
+func TestTwoKindsAtOnce(t *testing.T) {
+	r, docker, vm := rigKinds(t)
+	r.start()
+	jl := r.f.AddJob(repo, "burner-linux")
+	jm := r.f.AddJob(repo, "burner-macos")
+	r.until("both run", func() bool { return r.job(0).State == forgetest.Running && r.job(1).State == forgetest.Running })
+	if l, _, _ := docker.counts(); l != 1 {
+		t.Fatalf("%d containers", l)
+	}
+	if l, _, _ := vm.counts(); l != 1 {
+		t.Fatalf("%d VMs", l)
+	}
+	all, _ := r.l.Attempts()
+	backends := map[string]string{}
+	for _, a := range all {
+		backends[a.Pool] = a.Backend + " " + a.Template
+	}
+	if backends["containers"] != "docker "+r.cfg.Kinds["linux"].Template || backends["macos"] != "vmpal golden-mac" {
+		t.Fatalf("attempts: %v", backends)
+	}
+	vm.mu.Lock()
+	tm := slices.Clone(vm.templates)
+	vm.mu.Unlock()
+	if !slices.Equal(tm, []string{"golden-mac"}) {
+		t.Fatalf("the VM was made from %v", tm)
+	}
+	r.f.Finish(jl.ID, "succeeded")
+	r.f.Finish(jm.ID, "succeeded")
+	r.until("all gone", func() bool { return r.ledgerEmpty() && r.noRunners() })
+}
+
+// A template that isn't ready: jobs of that kind wait, the attention item
+// says why with its remedy, the other kinds go on, and it clears when the
+// template is back, without waiting out a pause (step 6, case 8).
+func TestOneKindNotReady(t *testing.T) {
+	r, _, vm := rigKinds(t)
+	att := &fakeAttention{}
+	r.cfg.Attention = att
+	r.cfg.Pause = time.Hour // the job runs when the template is back, not when a pause ends
+	vm.readyErr = &env.NotReady{Key: "template", Cause: `VMPal has no VM named "golden-mac"`, Remedy: "make it"}
+	r.start()
+	r.f.AddJob(repo, "burner-macos")
+	jl := r.f.AddJob(repo, "burner-linux")
+	r.until("the linux job runs", func() bool { return r.job(1).State == forgetest.Running })
+	r.until("raised", func() bool { return att.has("ready:macos") })
+	if c, rem := att.item("ready:macos"); !strings.Contains(c, "the macos environment can't take a job") || !strings.Contains(c, "no VM named") ||
+		!strings.Contains(rem, "make it") {
+		t.Fatalf("cause %q, remedy %q", c, rem)
+	}
+	if att.has("ready:linux") || att.has("ready:docker") {
+		t.Fatal("the other kind was put on the list")
+	}
+	if r.job(0).State != forgetest.Waiting {
+		t.Fatal("the macOS job ran without its template")
+	}
+	if _, made, _ := vm.counts(); made != 0 {
+		t.Fatal("a VM was made")
+	}
+	if n, _ := r.l.PoolUsage("macos"); n != 0 {
+		t.Fatal("a place was taken")
+	}
+	// A full disk is its own item. The first isn't cleared for it: Ready
+	// names the first thing wrong, which says nothing of the rest.
+	vm.mu.Lock()
+	vm.readyErr = &env.NotReady{Key: "disk", Cause: "the disk has 1.0 GB left", Remedy: "free some room"}
+	vm.mu.Unlock()
+	r.until("the disk's item", func() bool { return att.has("disk:macos") })
+	if !att.has("ready:macos") {
+		t.Fatal("the template's item was cleared with the template still not seen ready")
+	}
+	if !strings.Contains(r.log.String(), "the macos environment isn't ready: the disk has 1.0 GB left") {
+		t.Fatalf("a changed reason wasn't said:\n%s", r.log.String())
+	}
+	vm.mu.Lock()
+	vm.readyErr = nil
+	vm.mu.Unlock()
+	r.until("cleared, and the job runs", func() bool {
+		return !att.has("disk:macos") && !att.has("ready:macos") && r.job(0).State == forgetest.Running
+	})
+	r.f.Finish(jl.ID, "succeeded")
+	r.f.Finish(r.job(0).ID, "succeeded")
+	r.until("all gone", func() bool { return r.ledgerEmpty() })
+}
+
+// "No room now" (two macOS VMs run already) is nothing made and tried again
+// later: no attention item, no place held, and the job runs when there is
+// room (step 6).
+func TestNoRoomIsNotAnError(t *testing.T) {
+	r, _, vm := rigKinds(t)
+	att := &fakeAttention{}
+	r.cfg.Attention = att
+	vm.readyErr = fmt.Errorf("%w: this Mac runs 2 macOS VMs already", env.ErrNoRoom)
+	r.start()
+	r.f.AddJob(repo, "burner-macos")
+	r.until("said", func() bool { return strings.Contains(r.log.String(), "nothing is made, and it is tried again") })
+	time.Sleep(200 * time.Millisecond) // several tries
+	if att.count() != 0 {
+		t.Fatalf("an attention item for no room: %v", att.keys())
+	}
+	if n := strings.Count(r.log.String(), "nothing is made"); n != 1 {
+		t.Fatalf("said %d times", n)
+	}
+	if all, _ := r.l.Attempts(); len(all) != 0 {
+		t.Fatal("an attempt was begun")
+	}
+	if h, _, _ := r.l.History(10); len(h) != 0 {
+		t.Fatalf("the history has %d lines for tries that made nothing", len(h))
+	}
+	// The start itself refused (VMs burner can't see): the clone that was
+	// made is destroyed, nothing is left, and it is tried again.
+	vm.mu.Lock()
+	vm.readyErr, vm.startErr = nil, fmt.Errorf("%w: this Mac runs two macOS VMs already", env.ErrNoRoom)
+	vm.mu.Unlock()
+	r.until("made and destroyed", func() bool {
+		l, made, _ := vm.counts()
+		return made >= 1 && l == 0 && r.ledgerEmpty()
+	})
+	if att.count() != 0 {
+		t.Fatalf("an attention item for no room: %v", att.keys())
+	}
+	if !strings.Contains(r.log.String(), "nothing is kept of it, and it is tried again later") {
+		t.Fatalf("log:\n%s", r.log.String())
+	}
+	vm.mu.Lock()
+	vm.startErr = nil
+	vm.mu.Unlock()
+	r.until("the job runs", func() bool { return r.job(0).State == forgetest.Running })
+	if n, _ := r.l.PoolUsage("macos"); n != 1 {
+		t.Fatalf("%d places", n)
+	}
+	r.f.Finish(r.job(0).ID, "succeeded")
+	r.until("all gone", func() bool { return r.ledgerEmpty() })
+}
+
+// A VM can take longer to make than GitHub keeps an assignment without a
+// runner. The withdrawal alone changes nothing: the instance being made
+// isn't given up, no second one is made for the job assigned again, and the
+// runner, when it comes up, takes it (section 12, step 6).
+func TestRunnerUpAfterWithdrawal(t *testing.T) {
+	r, _, vm := rigKinds(t)
+	r.f.Reassign = 150 * time.Millisecond // GitHub's five minutes
+	vm.createWait = make(chan struct{})
+	r.start()
+	r.f.AddJob(repo, "burner-macos")
+	r.until("withdrawn, and assigned again", func() bool {
+		return strings.Count(r.log.String(), "an assignment ended without a runner") >= 2
+	})
+	if all, _ := r.l.Attempts(); len(all) != 1 || all[0].Settling {
+		t.Fatalf("the attempt whose VM is being made: %+v", all)
+	}
+	close(vm.createWait)
+	r.until("the job runs", func() bool { return r.job(0).State == forgetest.Running })
+	if _, made, _ := vm.counts(); made != 1 {
+		t.Fatalf("%d VMs were made for one job", made)
+	}
+	if strings.Contains(r.log.String(), "given up") {
+		t.Fatalf("the runner was given up:\n%s", r.log.String())
+	}
+	r.f.Finish(r.job(0).ID, "succeeded")
+	r.until("all gone", func() bool { return r.ledgerEmpty() && r.noRunners() })
+}
+
+// Two macOS jobs with the pool at one: the second waits, then runs (step 6,
+// case 5).
+func TestTwoVMJobsOnePlace(t *testing.T) {
+	r, _, vm := rigKinds(t)
+	r.start()
+	j1 := r.f.AddJob(repo, "burner-macos")
+	r.f.AddJob(repo, "burner-macos")
+	r.until("one runs", func() bool { return r.job(0).State == forgetest.Running || r.job(1).State == forgetest.Running })
+	time.Sleep(150 * time.Millisecond)
+	if _, _, most := vm.counts(); most != 1 {
+		t.Fatalf("%d VMs at once with a pool of one", most)
+	}
+	first, second := 0, 1
+	if r.job(1).State == forgetest.Running {
+		first, second = 1, 0
+	}
+	_ = j1
+	if r.job(second).State != forgetest.Waiting {
+		t.Fatal("the second job didn't wait")
+	}
+	r.f.Finish(r.job(first).ID, "succeeded")
+	r.until("the second runs", func() bool { return r.job(second).State == forgetest.Running })
+	r.f.Finish(r.job(second).ID, "succeeded")
+	r.until("all gone", func() bool { return r.ledgerEmpty() && r.noRunners() })
+	if _, made, most := vm.counts(); made != 2 || most != 1 {
+		t.Fatalf("made %d, most %d", made, most)
+	}
+}
+
+// A create that says it made nothing (the handle is the name of a VM that
+// was there already) is never settled by its handle: Destroy isn't asked for
+// it, which by that name would delete a VM burner didn't make.
+func TestNothingMadeIsNeverDestroyed(t *testing.T) {
+	r, _, vm := rigKinds(t)
+	vm.createErr = fmt.Errorf("%w: a VM of that name exists already", env.ErrNothingMade)
+	r.start()
+	r.f.AddJob(repo, "burner-macos")
+	r.until("tried", func() bool { return strings.Contains(r.log.String(), "making the instance") })
+	r.until("settled", func() bool { return r.ledgerEmpty() })
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	if len(vm.destroys) != 0 {
+		t.Fatalf("Destroy was asked for %v", vm.destroys)
+	}
+}
+
+// A target whose kind this machine doesn't have (a config naming one) holds
+// nothing up and makes nothing.
+func TestUnknownKind(t *testing.T) {
+	odd := Target{Repo: repo, RepoID: 42, Queue: "burner-odd-m", Labels: []string{"burner-odd"}, Pool: "odd", HandlePrefix: "burner-odd", Kind: "odd"}
+	lin := target1
+	lin.Kind = "linux"
+	r := newRig(t, 1, lin, odd)
+	r.cfg.Kinds = map[string]Kind{"linux": {Env: r.env, Backend: "docker", Template: r.cfg.Template}}
+	r.cfg.Env, r.cfg.Backend, r.cfg.Template = nil, "", ""
+	r.start()
+	r.f.AddJob(repo, "burner-odd")
+	jl := r.f.AddJob(repo, "burner-linux")
+	r.until("the linux job runs", func() bool { return r.job(1).State == forgetest.Running })
+	r.until("said", func() bool { return strings.Contains(r.log.String(), `no "odd" environment on this machine`) })
+	if n, _ := r.l.PoolUsage("odd"); n != 0 {
+		t.Fatal("a place was taken")
+	}
+	r.f.Finish(jl.ID, "succeeded")
+	r.until("gone", func() bool { return r.ledgerEmpty() })
 }

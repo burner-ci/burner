@@ -38,6 +38,26 @@ var ErrNoExitCode = errors.New("the command's exit code isn't known")
 // instance's place at once (ledger.CreateFailed).
 var ErrNothingMade = errors.New("nothing of the instance was left")
 
+// ErrNoRoom is an instance the host has no room for now, for a reason that
+// isn't the template's or burner's: a Mac runs two macOS VMs at most, and
+// burner can't see the ones started outside it. Nothing is made, or what was
+// is destroyed like any instance; it is tried again later, and isn't an error
+// to tell the user of.
+var ErrNoRoom = errors.New("no room for the instance now")
+
+// NotReady is why a template can't take a job now, in words for the user,
+// with what puts it right. Ready returns one for what the user has to see to.
+// Key names the cause ("template", "tools", "runner", "disk"): a full disk
+// is its own item of the attention list, and every other cause is the
+// environment's one item, with the cause's own words.
+type NotReady struct {
+	Key    string
+	Cause  string
+	Remedy string
+}
+
+func (e *NotReady) Error() string { return e.Cause }
+
 // Environment is one kind of instance (section 5). Every instance is named by a
 // handle the engine chose and wrote in the ledger before the instance was made;
 // Find and Destroy go by that handle, and by nothing else: never by a pattern,

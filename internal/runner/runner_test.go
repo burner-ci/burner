@@ -2,10 +2,14 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -141,5 +145,71 @@ func TestManifestRedirectElsewhereRefused(t *testing.T) {
 	}
 	if otherSeen != 0 {
 		t.Fatal("the other host was asked")
+	}
+}
+
+// The tarball is downloaded once, without a credential, and kept only when
+// it is the file GitHub's digest names.
+func TestFetch(t *testing.T) {
+	body := "the runner's tarball"
+	sum := sha256.Sum256([]byte(body))
+	hits, auth := 0, ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		auth += r.Header.Get("Authorization")
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	dir := filepath.Join(t.TempDir(), "runners")
+	a := Asset{Name: "actions-runner-osx-arm64-2.999.0.tar.gz", URL: srv.URL + "/x", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(body))}
+	p, err := Fetch(context.Background(), nil, a, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != body || filepath.Base(p) != a.Name {
+		t.Fatalf("%s holds %q", p, b)
+	}
+	if _, err := Fetch(context.Background(), nil, a, dir); err != nil || hits != 1 {
+		t.Fatalf("downloaded %d times: %v", hits, err)
+	}
+	if auth != "" {
+		t.Fatal("a credential went with the download")
+	}
+	// The file changed on the disk since: downloaded again, not trusted.
+	os.WriteFile(p, []byte("changed"), 0o600)
+	if _, err := Fetch(context.Background(), nil, a, dir); err != nil || hits != 2 {
+		t.Fatalf("a changed file was kept: %d downloads, %v", hits, err)
+	}
+	// Another file than the digest names: refused, and nothing is left of it.
+	bad := a
+	bad.Name, bad.SHA256 = "actions-runner-linux-arm64-2.999.0.tar.gz", strings.Repeat("0", 64)
+	if _, err := Fetch(context.Background(), nil, bad, dir); err == nil || !strings.Contains(err.Error(), "not GitHub's") {
+		t.Fatalf("got %v", err)
+	}
+	longer := a
+	longer.Name, longer.Size = "actions-runner-linux-x64-2.999.0.tar.gz", 3
+	if _, err := Fetch(context.Background(), nil, longer, dir); err == nil {
+		t.Fatal("a file longer than GitHub said was kept")
+	}
+	if _, err := Fetch(context.Background(), nil, Asset{Name: "../x", URL: srv.URL, SHA256: a.SHA256}, dir); err == nil {
+		t.Fatal("a name that isn't a runner tarball's was taken")
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 || entries[0].Name() != a.Name {
+		t.Fatalf("left in the folder: %v", entries)
+	}
+	// Earlier releases go; nothing else in the folder does.
+	old := filepath.Join(dir, "actions-runner-osx-arm64-2.998.0.tar.gz")
+	other := filepath.Join(dir, "notes.txt")
+	os.WriteFile(old, []byte("x"), 0o600)
+	os.WriteFile(other, []byte("x"), 0o600)
+	Prune(dir, p)
+	if _, err := os.Stat(old); err == nil {
+		t.Error("an earlier release was kept")
+	}
+	for _, keep := range []string{p, other} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("%s went: %v", keep, err)
+		}
 	}
 }

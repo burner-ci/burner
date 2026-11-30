@@ -77,10 +77,18 @@ type Attempt struct {
 
 	Owner Owner `json:"owner"`
 
-	Began     time.Time `json:"began"`
-	Listening time.Time `json:"listening,omitzero"`
-	Running   time.Time `json:"running,omitzero"`
-	Updated   time.Time `json:"updated"`
+	Began time.Time `json:"began"`
+	// Boot names the boot the attempt began in, and BeganAwake and
+	// RequestedAwake are Began and Requested on that boot's awake clock
+	// (nanoseconds awake since it): the create and register timeouts count
+	// on it, so the time the machine slept doesn't pass for time a create
+	// had to finish.
+	Boot           string    `json:"boot,omitzero"`
+	BeganAwake     int64     `json:"began_awake,omitzero"`
+	RequestedAwake int64     `json:"requested_awake,omitzero"`
+	Listening      time.Time `json:"listening,omitzero"`
+	Running        time.Time `json:"running,omitzero"`
+	Updated        time.Time `json:"updated"`
 
 	// Cleanup that failed: how often, the last error, when it is tried again.
 	Tries     int       `json:"tries,omitzero"`

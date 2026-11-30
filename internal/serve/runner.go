@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/burner-ci/burner/internal/api"
 	"github.com/burner-ci/burner/internal/attention"
+	"github.com/burner-ci/burner/internal/env/vmpal"
 	"github.com/burner-ci/burner/internal/fsys"
 	"github.com/burner-ci/burner/internal/runner"
 )
@@ -34,6 +36,16 @@ type runnerState struct {
 	BehindSince time.Time `json:"behind_since,omitzero"`
 	CheckErr    string    `json:"check_error,omitempty"`
 	NextCheck   time.Time `json:"-"`
+	// Tarballs are the runner's files for VMs, by platform (osx-arm64,
+	// linux-arm64): downloaded once to this machine, checked against
+	// GitHub's SHA-256, and copied into each clone (section 7).
+	Tarballs map[string]tarball `json:"tarballs,omitempty"`
+}
+
+type tarball struct {
+	Path    string `json:"path"`
+	SHA256  string `json:"sha256"`
+	Version string `json:"version"`
 }
 
 // runnerWatch checks for a newer runner at start and once a day after.
@@ -48,6 +60,32 @@ type runnerWatch struct {
 	log   func(format string, args ...any)
 	now   func() time.Time
 	every time.Duration
+	// noImage: no container environment is served, so no runner image is
+	// asked for or pulled. platforms are the tarballs the VM environments
+	// served need, kept in dir.
+	noImage   bool
+	platforms []string
+	dir       string
+	fetch     func(ctx context.Context, a runner.Asset, dir string) (string, error)
+	pruned    bool // earlier releases' files were removed, once, at start
+}
+
+// tarballFor is the runner to copy into a VM of a platform.
+func (w *runnerWatch) tarballFor(platform string) (vmpal.Tarball, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t, ok := w.st.Tarballs[platform]
+	if !ok {
+		return vmpal.Tarball{}, fmt.Errorf("burner has no runner for %s yet (%s)", platform, cmpOr(w.st.CheckErr, "not downloaded"))
+	}
+	return vmpal.Tarball{Path: t.Path, SHA256: t.SHA256, Version: t.Version}, nil
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 func (w *runnerWatch) status() api.Runner {
@@ -74,8 +112,9 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 	}
 	rel, err := runner.Latest(ctx, w.gh)
 	var img string
-	if err == nil {
-		img, err = reg.Image(ctx, rel.Version)
+	var imgErr error
+	if err == nil && !w.noImage {
+		img, imgErr = reg.Image(ctx, rel.Version)
 	}
 	w.mu.Lock()
 	now := w.now()
@@ -88,21 +127,77 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 			w.st.BehindSince = rel.Published
 		}
 	}
-	cur := w.st.Image
+	cur, was := w.st.Image, w.st.Version
 	w.mu.Unlock()
-	if err == nil && img != cur {
-		// Pulled before it is used: a pull that fails leaves the one in use.
+	// Each form the runner is used in is had by itself, before it is used:
+	// the image for containers, a file for each kind of VM. One that can't
+	// be had leaves the one in use, and holds none of the others back: a
+	// download that fails doesn't keep container jobs from running.
+	var errs []string
+	if imgErr != nil {
+		errs = append(errs, imgErr.Error())
+	} else if err == nil && !w.noImage && img != cur {
+		// Pulled before it is used.
 		if perr := w.ready(ctx, img); perr != nil {
-			w.mu.Lock()
-			w.st.CheckErr = fmt.Sprintf("the runner image %s can't be had: %v", rel.Version, perr)
-			w.mu.Unlock()
+			errs = append(errs, fmt.Sprintf("the runner image %s can't be had: %v", rel.Version, perr))
 		} else {
 			w.mu.Lock()
-			if cur != "" {
-				w.log("a newer runner: %s, from the next job (was %s)", rel.Version, w.st.Version)
-			}
-			w.st.Version, w.st.Image, w.st.BehindSince = rel.Version, img, time.Time{}
+			w.st.Image = img
 			w.mu.Unlock()
+		}
+	}
+	var keep []string
+	if err == nil {
+		fetch := w.fetch
+		if fetch == nil {
+			fetch = func(ctx context.Context, a runner.Asset, dir string) (string, error) {
+				return runner.Fetch(ctx, nil, a, dir)
+			}
+		}
+		for _, p := range w.platforms {
+			a, ok := rel.Tarballs[p]
+			if !ok {
+				errs = append(errs, fmt.Sprintf("runner %s has no file for %s", rel.Version, p))
+				continue
+			}
+			// Asked for at every check: the file that is there is checked
+			// against GitHub's digest again, and fetched again when it is
+			// gone or isn't the one.
+			path, ferr := fetch(ctx, a, w.dir)
+			if ferr != nil {
+				errs = append(errs, fmt.Sprintf("the runner %s for %s can't be had: %v", rel.Version, p, ferr))
+				continue
+			}
+			w.mu.Lock()
+			if w.st.Tarballs == nil {
+				w.st.Tarballs = map[string]tarball{}
+			}
+			w.st.Tarballs[p] = tarball{Path: path, SHA256: a.SHA256, Version: rel.Version}
+			w.mu.Unlock()
+			keep = append(keep, path)
+		}
+	}
+	if err == nil {
+		w.mu.Lock()
+		switch {
+		case len(errs) > 0:
+			w.st.CheckErr = strings.Join(errs, "; ")
+			if w.st.Version == "" && (w.noImage || (img != "" && w.st.Image == img)) {
+				w.st.Version = rel.Version // the first runner, as far as it was had
+			}
+		default:
+			if was != "" && was != rel.Version {
+				w.log("a newer runner: %s, from the next job (was %s)", rel.Version, was)
+			}
+			w.st.Version, w.st.BehindSince = rel.Version, time.Time{}
+		}
+		prune := len(errs) == 0 && !w.pruned && w.dir != ""
+		w.pruned = w.pruned || prune
+		w.mu.Unlock()
+		// Earlier releases' files go when burner starts, not while it
+		// serves: a clone being started may be copying one.
+		if prune {
+			runner.Prune(w.dir, keep...)
 		}
 	}
 	w.mu.Lock()
@@ -114,8 +209,11 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 		fsys.WriteFileAtomic(fsys.OS{}, w.state, b)
 	}
 	w.behind(now)
-	if w.st.Image == "" {
+	if w.st.Image == "" && !w.noImage {
 		return "", fmt.Errorf("no runner yet, and the newest can't be had: %v", errors.New(w.st.CheckErr))
+	}
+	if w.noImage {
+		return "", nil
 	}
 	return w.st.Image, nil
 }
@@ -174,4 +272,46 @@ func LastRunner(stateDir string) string {
 		return ""
 	}
 	return st.Image
+}
+
+// lastTarballs are the runner's files for VMs as burner last kept them.
+type lastTarballs map[string]tarball
+
+func (l lastTarballs) tarballFor(platform string) (vmpal.Tarball, error) {
+	t, ok := l[platform]
+	if !ok {
+		return vmpal.Tarball{}, fmt.Errorf("burner has no runner for %s yet: burner run downloads it", platform)
+	}
+	return vmpal.Tarball{Path: t.Path, SHA256: t.SHA256, Version: t.Version}, nil
+}
+
+// Tarballs is where the runner to copy into a clone comes from.
+type Tarballs = tarballs
+
+// LastTarballs is where env check gets the runner to copy into a clone when
+// no burner runs: what the last one kept in its state directory.
+func LastTarballs(stateDir string) Tarballs {
+	var st runnerState
+	if b, err := os.ReadFile(filepath.Join(stateDir, "runner.json")); err == nil {
+		json.Unmarshal(b, &st)
+	}
+	return lastTarballs(st.Tarballs)
+}
+
+// FetchTarballs has a release's files for the VM kinds on this machine,
+// downloading and checking those that aren't (as burner run does), and gives
+// them as a source. A kind whose file can't be had has none.
+func FetchTarballs(ctx context.Context, rel runner.Release, stateDir string, kinds []string) Tarballs {
+	out := lastTarballs{}
+	for _, k := range kinds {
+		p := vmpal.Platform(k)
+		a, ok := rel.Tarballs[p]
+		if !ok {
+			continue
+		}
+		if path, err := runner.Fetch(ctx, nil, a, RunnersDir(stateDir)); err == nil {
+			out[p] = tarball{Path: path, SHA256: a.SHA256, Version: rel.Version}
+		}
+	}
+	return out
 }

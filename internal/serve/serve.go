@@ -19,6 +19,7 @@ import (
 	"github.com/burner-ci/burner/internal/tools"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -27,8 +28,10 @@ import (
 	"syscall"
 
 	"github.com/burner-ci/burner/internal/config"
+	"github.com/burner-ci/burner/internal/disk"
 	"github.com/burner-ci/burner/internal/engine"
 	"github.com/burner-ci/burner/internal/env/docker"
+	"github.com/burner-ci/burner/internal/env/vmpal"
 	"github.com/burner-ci/burner/internal/forge"
 	"github.com/burner-ci/burner/internal/forge/github"
 	"github.com/burner-ci/burner/internal/fsys"
@@ -42,6 +45,9 @@ type Options struct {
 	Out       io.Writer
 	Forge     *github.Forge
 	Docker    *docker.Docker
+	// VMPal runs the vmpal command for the VM environments; nil is the one
+	// found on this machine.
+	VMPal vmpal.CLI
 	// Targets, when set, replaces the targets made from repos.toml (the real
 	// tests use it for two scale sets on one repo).
 	Targets func(machine string, defaults []engine.Target) []engine.Target
@@ -57,7 +63,7 @@ type Options struct {
 const ServiceEnv = "BURNER_SERVICE"
 
 // Tools are the programs burner runs, found without a login shell's PATH.
-var Tools = []string{"docker", "gh"}
+var Tools = []string{"docker", "gh", "vmpal"}
 
 // StateDir is where the ledger, the lock and this machine's name are:
 // $XDG_STATE_HOME/burner, or ~/.local/state/burner.
@@ -135,9 +141,11 @@ func Machine(dir string) (string, error) {
 	return h, nil
 }
 
-// Targets is one scale set per served repo on Linux: the environment built so
-// far. Others are named, and left.
-func Targets(served *config.Served, machine, goarch string, out io.Writer) []engine.Target {
+// Targets is one scale set per served repo and environment: containers
+// anywhere, VMs on a Mac (VMPal runs there), and only for a repo whose owner
+// said yes to what a VM job can reach (section 10). What isn't served is
+// said, and left.
+func Targets(served *config.Served, machine, goos, goarch string, out io.Writer) []engine.Target {
 	arch := map[string]string{"arm64": "ARM64", "amd64": "X64"}[goarch]
 	var ts []engine.Target
 	for _, r := range served.Repos {
@@ -146,14 +154,27 @@ func Targets(served *config.Served, machine, goarch string, out io.Writer) []eng
 			continue
 		}
 		for _, e := range r.Envs {
-			if e != config.EnvLinux {
-				fmt.Fprintf(out, "%s: the %s environment isn't built yet: its jobs aren't served\n", r.Name, e)
+			t := engine.Target{Repo: repo, RepoID: r.ID, Public: r.Public, Pool: config.PoolOf(e), HandlePrefix: "burner-" + e, Kind: e}
+			switch {
+			case e == config.EnvLinux:
+				t.Queue, t.Labels = "burner-linux-"+machine, []string{"burner-linux", "self-hosted", "Linux", arch}
+			case goos != "darwin" || (e == config.EnvMacOS && goarch != "arm64"):
+				fmt.Fprintf(out, "%s: %s jobs need a Mac with VMPal: not served on this machine\n", r.Name, e)
+				continue
+			case !r.LocalNetwork:
+				fmt.Fprintf(out, "%s: its %s jobs aren't served: a VM job can reach this Mac's own services and your local network, "+
+					"and that wasn't agreed to for this repository (burner add %s --env %s says what, and asks)\n", r.Name, e, r.Name, e)
+				continue
+			case e == config.EnvMacOS:
+				t.Queue, t.Labels = "burner-macos-"+machine, []string{"burner-macos", "self-hosted", "macOS", "ARM64"}
+			case e == config.EnvLinuxVM:
+				// "linuxvm" in the scale set's name: "burner-linux-vm-x" is also
+				// the linux scale set of a machine named "vm-x".
+				t.Queue, t.Labels = "burner-linuxvm-"+machine, []string{"burner-linux-vm", "self-hosted", "Linux", arch}
+			default:
 				continue
 			}
-			ts = append(ts, engine.Target{Repo: repo, RepoID: r.ID, Public: r.Public,
-				Queue:  "burner-linux-" + machine,
-				Labels: []string{"burner-linux", "self-hosted", "Linux", arch},
-				Pool:   "containers", HandlePrefix: "burner-linux"})
+			ts = append(ts, t)
 		}
 	}
 	return ts
@@ -196,6 +217,9 @@ func Run(ctx context.Context, o Options) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	for _, t := range tools.ExtendPath(Tools...) {
+		if t.Err != nil && t.Name == "vmpal" && runtime.GOOS != "darwin" {
+			continue // a Mac's tool
+		}
 		if t.Err != nil {
 			book.Printf("burner: %s: %v", t.Name, t.Err)
 		} else {
@@ -240,9 +264,14 @@ func Run(ctx context.Context, o Options) (err error) {
 	}
 	d := o.Docker
 	if d == nil {
-		d = docker.New(docker.Options{})
+		d = docker.New(docker.Options{MinFree: uint64(settings.Disk.MinFree(config.EnvLinux)) * disk.GB})
 	}
-	settlers := Settlers(d, f)
+	vcli := o.VMPal
+	if vcli == nil {
+		vcli = VMCLI()
+	}
+	handles := &vmpal.Handles{}
+	settlers := Settlers(d, VMSettler(vcli, handles), f)
 	// What a burner that ended left is settled first, whatever is needed to
 	// start new jobs: no repo served any more, GitHub or the registry out of
 	// reach, Docker without the runner image.
@@ -252,33 +281,56 @@ func Run(ctx context.Context, o Options) (err error) {
 		book.Printf("recovery: %d attempts of an ended burner taken over, %d settled, %d still owed",
 			rep.Adopted, rep.Finished, len(rep.Owed))
 	}
-	targets := Targets(served, machine, runtime.GOARCH, book)
+	targets := Targets(served, machine, runtime.GOOS, runtime.GOARCH, book)
 	if o.Targets != nil {
 		targets = o.Targets(machine, targets)
 	}
 	if len(targets) == 0 {
-		return errors.New("no repository is served on linux here: burner add one first")
+		return errors.New("no repository is served here: burner add one first")
+	}
+	// What the targets need: the runner image for containers, the runner's
+	// files for each kind of VM.
+	needs := map[string]bool{}
+	for _, t := range targets {
+		needs[cmpOr(t.Kind, config.EnvLinux)] = true
+	}
+	var platforms []string
+	for _, k := range VMKinds {
+		if needs[k] {
+			platforms = append(platforms, vmpal.Platform(k))
+		}
 	}
 	stop := StopBudget(ident.Service)
 	att := attention.New(settings.Attention.Command, book.Printf)
 	defer att.Wait(stop.Attention)
 	keeper := awake.New(book.Printf)
 	runners := &runnerWatch{state: filepath.Join(o.StateDir, "runner.json"), gh: f.API, att: att, log: book.Printf,
-		now: time.Now, ready: d.Ready}
-	// The newest runner, by its image's digest (section 7); the one used last
-	// when GitHub or the registry can't be asked now.
+		now: time.Now, ready: d.Have, noImage: !needs[config.EnvLinux], platforms: platforms, dir: RunnersDir(o.StateDir)}
+	// The newest runner, by its image's digest and its files' (section 7);
+	// the one used last when GitHub or the registry can't be asked now.
 	template, err := runners.check(ctx)
 	if err != nil {
 		return err
 	}
-	book.Printf("burner: machine %s, runner %s (%s)", machine, runners.status().Version, template)
-	if err := d.Ready(ctx, template); err != nil {
-		return fmt.Errorf("the linux environment isn't ready: %w", err)
+	book.Printf("burner: machine %s, runner %s (%s)", machine, runners.status().Version, cmpOr(template, "for VMs"))
+	kinds := map[string]engine.Kind{}
+	if needs[config.EnvLinux] {
+		// A linux environment that isn't ready is an item of the attention
+		// list, as a VM's is: the other kinds go on.
+		kinds[config.EnvLinux] = engine.Kind{Env: d, Backend: "docker", Template: template}
+	}
+	vms := map[string]*vmpal.VMPal{}
+	for _, k := range VMKinds {
+		if !needs[k] {
+			continue
+		}
+		vms[k] = newVM(k, settings, vcli, runners, book.Printf, handles)
+		kinds[k] = engine.Kind{Env: vms[k], Backend: vmpal.Backend, Template: settings.Templates.Name(k)}
 	}
 	c := engine.Config{
 		Targets:  targets,
-		PoolSize: func(string) int { return settings.Pools.Size(config.EnvLinux) },
-		Forge:    f, Env: d, Backend: "docker", Template: template,
+		PoolSize: func(pool string) int { return poolSize(settings, pool) },
+		Forge:    f, Kinds: kinds,
 		Ledger:    l,
 		Settlers:  settlers,
 		Owner:     machine,
@@ -298,25 +350,48 @@ func Run(ctx context.Context, o Options) (err error) {
 	eng := engine.New(c)
 	// From now on the API serves the running burner; or, if a stop was asked
 	// while it started, nothing is served and burner ends.
-	if !front.serving(&service{started: front.started, machine: machine, eng: eng, l: l, book: book, att: att, keeper: keeper,
+	svc := &service{started: front.started, machine: machine, eng: eng, l: l, book: book, att: att, keeper: keeper,
 		runners: runners, settings: settings, served: served, d: d, f: f, configDir: o.ConfigDir, stateDir: o.StateDir,
-		ident: ident}) {
+		ident: ident, vcli: vcli, settlers: settlers, run: ctx}
+	if !front.serving(svc) {
 		return nil
 	}
 	// Once a day, a newer runner: the next job uses it.
-	go runners.loop(ctx, eng.SetTemplate)
-	return eng.Run(ctx)
+	go runners.loop(ctx, func(img string) {
+		if img != "" {
+			eng.SetTemplate(config.EnvLinux, img)
+		}
+	})
+	err = eng.Run(ctx)
+	// An env check under way has a clone of its own: it was cut short as
+	// burner stopped, and is given the cleanup's time to delete it. What it
+	// doesn't delete stays in the ledger.
+	checked := make(chan struct{})
+	go func() { svc.checks.Wait(); close(checked) }()
+	select {
+	case <-checked:
+	case <-time.After(stop.Grace):
+		// Cut short with the engine, it had the engine's time already.
+		book.Printf("stopping: an env check's cleanup is still under way: what isn't done stays owed in the ledger")
+	}
+	return err
 }
 
-// Settlers settle with Docker and GitHub, and with nothing else: an attempt of
-// another backend or forge stays owed, and says why.
-func Settlers(d ledger.Instances, f *github.Forge) ledger.Settlers {
+// Settlers settle with Docker, VMPal (v; nil where there is none) and
+// GitHub, and with nothing else: an attempt of another backend or forge stays
+// owed, and says why. They go by the attempt's own backend, whatever is
+// served now: a repo or an environment taken out of the config is still
+// settled.
+func Settlers(d, v ledger.Instances, f *github.Forge) ledger.Settlers {
 	return ledger.Settlers{
 		Instances: func(b string) (ledger.Instances, error) {
-			if b != "docker" {
-				return nil, fmt.Errorf("no backend %q here", b)
+			switch {
+			case b == "docker":
+				return d, nil
+			case b == vmpal.Backend && v != nil:
+				return v, nil
 			}
-			return d, nil
+			return nil, fmt.Errorf("no backend %q here", b)
 		},
 		Runners: func(name string) (ledger.Runners, error) {
 			if name != engine.ForgeName {
@@ -388,4 +463,50 @@ func StopBudget(serviceName string) Stop {
 		return Stop{Cleanup: 30 * time.Second, Grace: 10 * time.Second, Attention: 5 * time.Second}
 	}
 	return Stop{Cleanup: 90 * time.Second, Grace: 45 * time.Second, Attention: 10 * time.Second}
+}
+
+// Kept says what burner down leaves on this machine as a cache, each with its
+// size and the command that removes it: the runner image and the network
+// rule's holder image in Docker, and the runner's files for VMs.
+func Kept(ctx context.Context, stateDir string) []string {
+	var out []string
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if p, err := tools.Find("docker"); err == nil {
+		size := func(ref string) (int64, bool) {
+			cmd := exec.CommandContext(ctx, p, "image", "inspect", "--format", "{{.Size}}", ref)
+			cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME=" + os.Getenv("HOME")}
+			b, err := cmd.Output()
+			n, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+			return n, err == nil && perr == nil
+		}
+		if img := LastRunner(stateDir); img != "" {
+			if n, ok := size(img); ok {
+				out = append(out, fmt.Sprintf("the runner image, %s: docker image rm %s", disk.Words(uint64(n)), img))
+			}
+		}
+		if n, ok := size(docker.HolderImage()); ok {
+			out = append(out, fmt.Sprintf("the network rule's holder image, %s: docker image rm %s", disk.Words(uint64(n)), docker.HolderImage()))
+		}
+	}
+	dir := RunnersDir(stateDir)
+	var total int64
+	files := 0
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() {
+				total += fi.Size()
+				files++
+			}
+		}
+	}
+	if files > 0 {
+		out = append(out, fmt.Sprintf("the runner's files for VMs, %s: rm -r -- %s", disk.Words(uint64(total)), shellQuote(dir)))
+	}
+	return out
+}
+
+// shellQuote is a path as one word of a command to paste into a shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

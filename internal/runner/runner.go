@@ -6,13 +6,18 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -168,4 +173,96 @@ func (im Images) Image(ctx context.Context, version string) (string, error) {
 		return "", fmt.Errorf("the registry's digest for runner %s is %q", version, d)
 	}
 	return host + "/" + ImageRepo + ":" + version + "@" + d, nil
+}
+
+// Fetch downloads a release's tarball into dir, unless the file is there
+// already, and checks it against the SHA-256 GitHub's release API gave: a
+// file that doesn't match is removed, and is never the one returned. No
+// credential goes with the download: the release is public, and GitHub
+// redirects it to another host.
+func Fetch(ctx context.Context, hc *http.Client, a Asset, dir string) (string, error) {
+	if !tarballRE.MatchString(a.Name) || !digestRE.MatchString("sha256:"+a.SHA256) {
+		return "", fmt.Errorf("%q isn't a runner tarball with a SHA-256", a.Name)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, a.Name)
+	if sum, err := fileSum(path); err == nil && sum == a.SHA256 {
+		return path, nil
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Minute}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("downloading %s: %w", a.Name, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("downloading %s: %s", a.Name, resp.Status)
+	}
+	tmp, err := os.CreateTemp(dir, ".download-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	h := sha256.New()
+	// A file larger than GitHub said isn't the release's: cut off there.
+	limit := a.Size
+	if limit <= 0 {
+		limit = 1 << 30
+	}
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, limit+1))
+	// On the disk before it takes its name: a file cut short by a power
+	// loss must not be the one found there (it would be fetched again, as
+	// its digest is checked each time, but only at the next check).
+	if serr := tmp.Sync(); err == nil {
+		err = serr
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", fmt.Errorf("downloading %s: %w", a.Name, err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); n > limit || got != a.SHA256 {
+		return "", fmt.Errorf("%s as downloaded has SHA-256 %s (%d bytes), not GitHub's %s: not kept", a.Name, got, n, a.SHA256)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func fileSum(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Prune removes the runner tarballs in dir that aren't among keep: those of
+// earlier releases. Nothing but a runner tarball's name is touched.
+func Prune(dir string, keep ...string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		if e.Type().IsRegular() && tarballRE.MatchString(e.Name()) && !slices.Contains(keep, p) {
+			os.Remove(p)
+		}
+	}
 }

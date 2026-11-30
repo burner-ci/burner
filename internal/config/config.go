@@ -97,8 +97,74 @@ var ErrNewerFormat = errors.New("written by a newer version of burner")
 type Settings struct {
 	Format    int       `toml:"format"`
 	Pools     Pools     `toml:"pools"`
+	Templates Templates `toml:"templates"`
+	Disk      Disk      `toml:"disk"`
 	Attention Attention `toml:"attention"`
 }
+
+// Templates name the VM each VM environment clones for a job: its name in
+// the VM tool, which no other VM there may share.
+type Templates struct {
+	LinuxVM string `toml:"linux-vm"`
+	MacOS   string `toml:"macos"`
+}
+
+// Name is the template of a VM environment, or "".
+func (t Templates) Name(env string) string {
+	switch env {
+	case EnvLinuxVM:
+		return t.LinuxVM
+	case EnvMacOS:
+		return t.MacOS
+	}
+	return ""
+}
+
+// Disk is the room, in gigabytes, an instance of each environment needs on
+// the disk it goes on: with less, none is made, and its jobs wait (section
+// 6). Absent means the default; 0 doesn't ask.
+type Disk struct {
+	Containers *int `toml:"containers"`
+	LinuxVMs   *int `toml:"linux-vm"`
+	MacOSVMs   *int `toml:"macos"`
+}
+
+// Default room an instance needs, in gigabytes.
+const (
+	DefaultDiskContainers = 5
+	DefaultDiskLinuxVMs   = 15
+	DefaultDiskMacOSVMs   = 25
+)
+
+// MinFree is the room an instance of an environment needs, in gigabytes.
+func (d Disk) MinFree(env string) int {
+	get := func(v *int, def int) int {
+		if v == nil {
+			return def
+		}
+		return *v
+	}
+	switch env {
+	case EnvLinux:
+		return get(d.Containers, DefaultDiskContainers)
+	case EnvLinuxVM:
+		return get(d.LinuxVMs, DefaultDiskLinuxVMs)
+	case EnvMacOS:
+		return get(d.MacOSVMs, DefaultDiskMacOSVMs)
+	}
+	return 0
+}
+
+// PoolOf is the pool an environment's instances draw from.
+func PoolOf(env string) string {
+	if env == EnvLinux {
+		return "containers"
+	}
+	return env
+}
+
+// IsVM says whether an environment's jobs run in VMs.
+func IsVM(env string) bool { return env == EnvLinuxVM || env == EnvMacOS }
 
 // Attention is what burner runs when an item of its attention list appears,
 // and again when it clears (section 6): a program and its arguments, run with
@@ -148,6 +214,11 @@ type Repo struct {
 	Envs  []string `toml:"envs"`
 	// Public is the opt-in for a public repository (burner add --public).
 	Public bool `toml:"public,omitempty"`
+	// LocalNetwork is the explicit yes to what a VM job can reach (burner add
+	// --allow-local-network): this machine's own services and its local
+	// network, which burner can't refuse a VM (section 10). Without it the
+	// repo's VM environments aren't served.
+	LocalNetwork bool `toml:"local-network,omitempty"`
 }
 
 // FindID returns the index of the repository with that forge ID, or -1.
@@ -175,7 +246,8 @@ func LoadSettings(fsy fsys.FS, dir string) (*Settings, error) {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 	var s Settings
-	allowed := []string{"format", "pools", "pools.containers", "pools.linux-vm", "pools.macos", "attention", "attention.command"}
+	allowed := []string{"format", "pools", "pools.containers", "pools.linux-vm", "pools.macos", "attention", "attention.command",
+		"templates", "templates.linux-vm", "templates.macos", "disk", "disk.containers", "disk.linux-vm", "disk.macos"}
 	if err := decode(path, data, &s, allowed); err != nil {
 		return nil, err
 	}
@@ -188,6 +260,27 @@ func LoadSettings(fsy fsys.FS, dir string) (*Settings, error) {
 			return nil, &UnreadableError{Path: path, Line: keyLine(data, "pools", p.key),
 				Reason: fmt.Sprintf("pools.%s is %d; it must be from 0 to %d", p.key, *p.v, p.max)}
 		}
+	}
+	for _, d := range []struct {
+		key string
+		v   *int
+	}{{"containers", s.Disk.Containers}, {"linux-vm", s.Disk.LinuxVMs}, {"macos", s.Disk.MacOSVMs}} {
+		if d.v != nil && (*d.v < 0 || *d.v > 100000) {
+			return nil, &UnreadableError{Path: path, Line: keyLine(data, "disk", d.key),
+				Reason: fmt.Sprintf("disk.%s is %d; it is a number of gigabytes, 0 or more", d.key, *d.v)}
+		}
+	}
+	for _, t := range []struct{ key, v string }{{"linux-vm", s.Templates.LinuxVM}, {"macos", s.Templates.MacOS}} {
+		// A VM's name as it is: only what would break a line of the log or a
+		// command's words is refused.
+		if strings.TrimSpace(t.v) != t.v || strings.ContainsFunc(t.v, func(r rune) bool { return r < 0x20 || r == 0x7f }) || len(t.v) > 200 {
+			return nil, &UnreadableError{Path: path, Line: keyLine(data, "templates", t.key),
+				Reason: fmt.Sprintf("templates.%s isn't a VM's name: %q", t.key, t.v)}
+		}
+	}
+	if s.Templates.LinuxVM != "" && s.Templates.LinuxVM == s.Templates.MacOS {
+		return nil, &UnreadableError{Path: path, Line: keyLine(data, "templates", "macos"),
+			Reason: fmt.Sprintf("templates.linux-vm and templates.macos name the same VM, %q", s.Templates.MacOS)}
 	}
 	if c := s.Attention.Command; len(c) > 0 && !filepath.IsAbs(c[0]) {
 		return nil, &UnreadableError{Path: path, Line: keyLine(data, "attention", "command"),
@@ -219,7 +312,7 @@ func LoadServed(fsy fsys.FS, dir string) (*Served, error) {
 
 func parseServed(path string, data []byte) (*Served, error) {
 	var s Served
-	allowed := []string{"format", "repo", "repo.name", "repo.id", "repo.forge", "repo.envs", "repo.public"}
+	allowed := []string{"format", "repo", "repo.name", "repo.id", "repo.forge", "repo.envs", "repo.public", "repo.local-network"}
 	if err := decode(path, data, &s, allowed); err != nil {
 		return nil, err
 	}

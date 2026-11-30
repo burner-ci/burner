@@ -289,6 +289,32 @@ func TestDown(t *testing.T) {
 	if !strings.Contains(o, "burner is down") || !strings.Contains(o, "Still owed in the ledger") || len(r.b.stops) != 0 {
 		t.Fatal(o, r.b.stops)
 	}
+	if strings.Contains(o, "Kept on this machine") {
+		t.Fatal("down spoke of a cache where there is none: ", o)
+	}
+}
+
+// down keeps the runner image and the runner's files as a cache, and says so:
+// each with its size and the command that removes it.
+func TestDownSaysWhatItKeeps(t *testing.T) {
+	r := newHostRig(t)
+	r.m.state = service.State{Installed: true, Loaded: true, Running: true, PID: 999999}
+	r.serve(running0("launchd", thisSum))
+	r.d.Host.Kept = func(context.Context) []string {
+		if r.m.removed == 0 {
+			t.Error("what is kept was asked before the service was removed")
+		}
+		return []string{"the runner image, 1.8 GB: docker image rm ghcr.io/x/runner@sha256:abc", "the runner's files for VMs, 257 MB: rm -r /state/runners"}
+	}
+	if code := r.run("down"); code != 0 {
+		t.Fatal(code, r.out.String(), r.errOut.String())
+	}
+	o := r.out.String()
+	for _, want := range []string{"Kept on this machine", "the runner image, 1.8 GB: docker image rm ghcr.io/x/runner@sha256:abc", "257 MB: rm -r /state/runners"} {
+		if !strings.Contains(o, want) {
+			t.Fatalf("down doesn't say %q:\n%s", want, o)
+		}
+	}
 }
 
 func TestDownWait(t *testing.T) {

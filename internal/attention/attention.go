@@ -31,6 +31,16 @@ type List struct {
 	now     func() time.Time
 	wg      sync.WaitGroup
 	queue   chan job // the command runs one at a time, in order
+	// told is the last change queued for the command, by item: "appeared",
+	// or absent once "cleared" was. A change the queue had no room for isn't
+	// one, so what the command hears of an item is always appeared, then
+	// cleared, turn about.
+	told map[string]bool
+	// do runs the command for one change; waitDelay is how long a run is
+	// waited for once the command has exited with a child still holding its
+	// output. Tests set both.
+	do        func(job)
+	waitDelay time.Duration
 }
 
 type job struct {
@@ -44,7 +54,9 @@ func New(command []string, log func(format string, args ...any)) *List {
 	if log == nil {
 		log = func(string, ...any) {}
 	}
-	l := &List{items: map[string]Item{}, command: command, log: log, now: time.Now, queue: make(chan job, 256)}
+	l := &List{items: map[string]Item{}, told: map[string]bool{}, command: command, log: log, now: time.Now, queue: make(chan job, 256),
+		waitDelay: 5 * time.Second}
+	l.do = l.execute
 	if len(command) > 0 {
 		go l.worker()
 	}
@@ -61,10 +73,23 @@ func (l *List) Raise(key, cause, remedy string) {
 		it.Since = old.Since
 	}
 	l.items[key] = it
+	// Queued under the lock that changed the list: the command's runs then
+	// come in the order of the changes, whichever goroutines made them.
+	// Queued after it, a "cleared" could pass the "appeared" it follows.
+	behind := false
+	if !had && !l.told[key] {
+		if l.run("appeared", it) {
+			l.told[key] = len(l.command) > 0
+		} else {
+			behind = true
+		}
+	}
 	l.mu.Unlock()
 	if !had {
 		l.log("needs attention: %s: %s (remedy: %s)", key, cause, remedy)
-		l.run("appeared", it)
+	}
+	if behind {
+		l.log("the attention command is behind: appeared %s not told", key)
 	}
 }
 
@@ -73,10 +98,21 @@ func (l *List) Clear(key string) {
 	l.mu.Lock()
 	it, had := l.items[key]
 	delete(l.items, key)
+	// Told only of an item the command was told appeared.
+	behind := false
+	if had && l.told[key] {
+		if l.run("cleared", it) {
+			delete(l.told, key)
+		} else {
+			behind = true
+		}
+	}
 	l.mu.Unlock()
 	if had {
 		l.log("no longer needs attention: %s", key)
-		l.run("cleared", it)
+	}
+	if behind {
+		l.log("the attention command is behind: cleared %s not told", key)
 	}
 }
 
@@ -131,16 +167,20 @@ func Env(event string, it Item) []string {
 	}
 }
 
-func (l *List) run(event string, it Item) {
+// run queues the command for one change, and says whether it could: it never
+// waits (it is called with the list locked), and a queue that is full drops
+// the change. l.mu is held.
+func (l *List) run(event string, it Item) bool {
 	if len(l.command) == 0 {
-		return
+		return true
 	}
 	l.wg.Add(1)
 	select {
 	case l.queue <- job{event, it}:
+		return true
 	default:
 		l.wg.Done()
-		l.log("the attention command is behind: %s %s not told", event, it.Key)
+		return false
 	}
 }
 
@@ -148,18 +188,23 @@ func (l *List) run(event string, it Item) {
 // before its "appeared".
 func (l *List) worker() {
 	for j := range l.queue {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		cmd := exec.CommandContext(ctx, l.command[0], l.command[1:]...)
-		cmd.Env = Env(j.event, j.it)
-		cmd.Dir = "/"
-		cmd.WaitDelay = 5 * time.Second // a child left holding its output doesn't hold burner
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if len(out) > 300 {
-				out = out[len(out)-300:]
-			}
-			l.log("the attention command failed (%s %s): %v: %s", j.event, j.it.Key, err, out)
-		}
-		cancel()
+		l.do(j)
 		l.wg.Done()
+	}
+}
+
+// execute runs the command for one change.
+func (l *List) execute(j job) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, l.command[0], l.command[1:]...)
+	cmd.Env = Env(j.event, j.it)
+	cmd.Dir = "/"
+	cmd.WaitDelay = l.waitDelay // a child left holding its output doesn't hold burner
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if len(out) > 300 {
+			out = out[len(out)-300:]
+		}
+		l.log("the attention command failed (%s %s): %v: %s", j.event, j.it.Key, err, out)
 	}
 }

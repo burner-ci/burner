@@ -42,6 +42,36 @@ type Target struct {
 	Pool   string     // the pool its instances draw from
 	// HandlePrefix starts every handle of this target.
 	HandlePrefix string
+	// Kind names the environment its jobs run in, among Config.Kinds; ""
+	// is Config.Env.
+	Kind string
+}
+
+// Kind is one environment the engine runs jobs in: containers, or a kind of
+// VM. Each has its own template, and is ready or not by itself: jobs of a
+// kind that isn't wait, and the other kinds go on.
+type Kind struct {
+	Env      env.Environment
+	Backend  string // the backend's name in the ledger: "docker", "vmpal"
+	Template string // the runner image by digest, or the VM to clone
+}
+
+// kind is a Kind as the engine runs it.
+type kind struct {
+	name string
+	Kind
+	notReady  bool      // Ready failed last: checked again until it doesn't
+	readyNext time.Time // when
+	noRoom    bool      // Ready said "no room now" last: said once
+	cause     string    // why Ready failed last
+}
+
+// label is the kind's name in logs and attention keys.
+func (k *kind) label() string {
+	if k.name != "" {
+		return k.name
+	}
+	return k.Backend
 }
 
 // Config is what an engine is made of.
@@ -49,6 +79,10 @@ type Config struct {
 	Targets  []Target
 	PoolSize func(pool string) int
 	Forge    forge.Forge
+	// Kinds are the environments, by name; a target names its own. Env,
+	// Backend and Template are the one kind of an engine that has no Kinds,
+	// named "".
+	Kinds    map[string]Kind
 	Env      env.Environment
 	Backend  string // the backend's name in the ledger: "docker"
 	Template string // the runner image, by digest
@@ -126,10 +160,8 @@ type Awake interface {
 type Engine struct {
 	c Config
 
-	tmplMu    sync.Mutex
-	template  string    // the runner image a new attempt uses
-	notReady  bool      // Ready failed last: checked again until it doesn't
-	readyNext time.Time // when
+	tmplMu sync.Mutex
+	kinds  map[string]*kind
 
 	mu       sync.Mutex
 	targets  []*target
@@ -161,7 +193,10 @@ type target struct {
 	saidDown    bool
 	preparing   int  // attempts being checked before they take a place
 	reconcile   bool // a reconcile is owed (a new session, or one that failed)
-	assignedNow int  // jobs assigned since the last counts
+	// notReadyPause: the pause is for a template that isn't ready, and ends
+	// when it is.
+	notReadyPause bool
+	assignedNow   int // jobs assigned since the last counts
 	// ending: jobs of ours that are over, which GitHub's count may still
 	// have: each counts as supply until GitHub's counts have caught up, so no
 	// instance is made for a job that is over.
@@ -272,9 +307,15 @@ func New(c Config) *Engine {
 	if c.Liveness == nil {
 		c.Liveness = ledger.Processes{}
 	}
-	e := &Engine{c: c, template: c.Template, giving: map[string]time.Time{}, cancels: map[string]context.CancelFunc{},
+	e := &Engine{c: c, kinds: map[string]*kind{}, giving: map[string]time.Time{}, cancels: map[string]context.CancelFunc{},
 		lingers: map[string]time.Time{}, busy: map[string]bool{}, wake: make(chan struct{}, 1),
 		events: make(chan event, 256)}
+	if c.Kinds == nil {
+		e.kinds[""] = &kind{Kind: Kind{Env: c.Env, Backend: c.Backend, Template: c.Template}}
+	}
+	for name, k := range c.Kinds {
+		e.kinds[name] = &kind{name: name, Kind: k}
+	}
 	for _, t := range c.Targets {
 		e.targets = append(e.targets, &target{Target: t, ending: map[string]*ending{}})
 	}
@@ -303,20 +344,30 @@ func (e *Engine) clear(key string) {
 	}
 }
 
-// Template is the runner image new attempts use.
-func (e *Engine) Template() string {
+// Template is the template new attempts of a kind use: the runner image, or
+// the VM to clone.
+func (e *Engine) Template(kindName string) string {
 	e.tmplMu.Lock()
 	defer e.tmplMu.Unlock()
-	return e.template
+	if k := e.kinds[kindName]; k != nil {
+		return k.Template
+	}
+	return ""
 }
 
-// SetTemplate makes new attempts use another runner image; those under way
-// keep theirs.
-func (e *Engine) SetTemplate(t string) {
+// SetTemplate makes new attempts of a kind use another template; those under
+// way keep theirs.
+func (e *Engine) SetTemplate(kindName, t string) {
 	e.tmplMu.Lock()
 	defer e.tmplMu.Unlock()
-	e.template = t
+	if k := e.kinds[kindName]; k != nil {
+		k.Template = t
+	}
 }
+
+// kindOf is a target's environment; nil when its kind isn't one of the
+// engine's (a config that names an environment this machine doesn't have).
+func (e *Engine) kindOf(t *target) *kind { return e.kinds[t.Kind] }
 
 func (e *Engine) poke() {
 	select {
@@ -767,25 +818,89 @@ func (e *Engine) recheck(ctx context.Context) {
 			})
 		}
 	}
-	e.tmplMu.Lock()
-	due := e.notReady && !now.Before(e.readyNext)
-	if due {
-		e.readyNext = now.Add(e.c.Retry)
+	for _, k := range e.kinds {
+		e.tmplMu.Lock()
+		due := k.notReady && !now.Before(k.readyNext)
+		if due {
+			k.readyNext = now.Add(e.c.Retry)
+		}
+		tmpl := k.Template
+		e.tmplMu.Unlock()
+		if due {
+			e.background("ready:"+k.name, func() {
+				cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				defer cancel()
+				e.readiness(ctx, k, k.Env.Ready(cctx, tmpl))
+			})
+		}
 	}
-	tmpl := e.template
-	e.tmplMu.Unlock()
-	if due {
-		e.background("ready", func() {
-			cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-			defer cancel()
-			if e.c.Env.Ready(cctx, tmpl) == nil {
-				e.tmplMu.Lock()
-				e.notReady = false
-				e.tmplMu.Unlock()
-				e.clear("ready:" + e.c.Backend)
+}
+
+// readiness takes what a kind's Ready answered: an item of the attention list
+// for what the user has to see to, with its remedy, cleared when the kind is
+// ready again; nothing to tell for "no room now", which passes by itself. It
+// says whether an attempt may begin.
+func (e *Engine) readiness(ctx context.Context, k *kind, err error) bool {
+	ready, disk := "ready:"+k.label(), "disk:"+k.label()
+	if err != nil && ctx.Err() != nil {
+		return false // burner stops: nothing to say of the template
+	}
+	var nr *env.NotReady
+	switch {
+	case err == nil || errors.Is(err, env.ErrNoRoom):
+		e.tmplMu.Lock()
+		was, said := k.notReady, k.noRoom
+		k.notReady, k.noRoom, k.cause = false, err != nil, ""
+		e.tmplMu.Unlock()
+		e.clear(ready)
+		e.clear(disk)
+		if was {
+			e.logf("the %s environment can take jobs again", k.label())
+			// Its jobs waited for this, not for a pause to end.
+			e.mu.Lock()
+			for _, t := range e.targets {
+				if t.Kind == k.name && t.notReadyPause {
+					t.pauseUntil, t.notReadyPause = time.Time{}, false
+				}
 			}
-		})
+			e.mu.Unlock()
+			e.poke()
+		}
+		if err != nil && !said {
+			e.logf("the %s environment: %v: nothing is made, and it is tried again", k.label(), err)
+		}
+		return err == nil
+	case errors.As(err, &nr):
+		// A full disk is its own item; every other cause is the kind's one
+		// item, whose words follow the cause. Neither is cleared for the
+		// other's sake: Ready names the first thing wrong, which says
+		// nothing of the rest, so an item goes only when Ready passes.
+		key := ready
+		if nr.Key == "disk" {
+			key = disk
+		}
+		e.raise(key, "the "+k.label()+" environment can't take a job: "+nr.Cause, cmpOr(nr.Remedy, "burner env check says more")+
+			"; its jobs wait in GitHub's queue meanwhile")
+	default:
+		e.raise(ready, "the "+k.label()+" environment can't take a job: "+err.Error(),
+			"burner env check says more; jobs wait in GitHub's queue meanwhile")
 	}
+	e.tmplMu.Lock()
+	was, before := k.notReady, k.cause
+	k.notReady, k.readyNext, k.noRoom, k.cause = true, e.c.Now().Add(e.c.Retry), false, err.Error()
+	e.tmplMu.Unlock()
+	// Said when it begins, and again when the reason changes.
+	if !was || before != err.Error() {
+		e.logf("the %s environment isn't ready: %v", k.label(), err)
+	}
+	return false
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // endLingering ends the runners still running past Linger after GitHub said
@@ -975,28 +1090,34 @@ func (e *Engine) begin(ctx context.Context, t *target) (ledger.Attempt, bool) {
 		}
 		return ledger.Attempt{}, false
 	}
-	tmpl := e.Template()
-	if err := e.c.Env.Ready(cctx, tmpl); err != nil && ctx.Err() != nil {
-		return ledger.Attempt{}, false // burner stops: nothing to say of the template
-	} else if err != nil {
-		e.logf("%s: the template isn't ready: %v", t.Repo, err)
-		e.raise("ready:"+e.c.Backend, "the "+e.c.Backend+" environment can't take a job: "+err.Error(),
-			"burner env check says more; jobs wait in GitHub's queue meanwhile")
-		e.tmplMu.Lock()
-		e.notReady, e.readyNext = true, e.c.Now().Add(e.c.Retry)
-		e.tmplMu.Unlock()
+	k := e.kindOf(t)
+	if k == nil {
+		e.logf("%s: %s: no %q environment on this machine", t.Repo, t.Queue, t.Kind)
 		e.pause(t)
 		return ledger.Attempt{}, false
 	}
-	e.clear("ready:" + e.c.Backend)
-	e.tmplMu.Lock()
-	e.notReady = false
-	e.tmplMu.Unlock()
+	tmpl := e.Template(t.Kind)
+	// Its own bound: a slow answer about the repo mustn't pass for an
+	// environment that doesn't answer.
+	rctx, rcancel := context.WithTimeout(ctx, 2*time.Minute)
+	rerr := k.Env.Ready(rctx, tmpl)
+	rcancel()
+	if !e.readiness(ctx, k, rerr) {
+		if errors.Is(rerr, env.ErrNoRoom) {
+			e.pauseFor(t, e.c.Retry) // no room now: nothing to wait out but that
+		} else if ctx.Err() == nil {
+			e.pause(t)
+			e.mu.Lock()
+			t.notReadyPause = true
+			e.mu.Unlock()
+		}
+		return ledger.Attempt{}, false
+	}
 	if e.Draining() {
 		return ledger.Attempt{}, false // burner is stopping: no place taken
 	}
 	a, err := e.c.Ledger.Begin(ledger.Spec{Forge: ForgeName, Repo: t.Repo.String(), Queue: t.Queue, Label: t.Labels[0],
-		Pool: t.Pool, Backend: e.c.Backend, Template: tmpl, HandlePrefix: t.HandlePrefix}, e.c.PoolSize(t.Pool))
+		Pool: t.Pool, Backend: k.Backend, Template: tmpl, HandlePrefix: t.HandlePrefix}, e.c.PoolSize(t.Pool))
 	switch {
 	case errors.Is(err, ledger.ErrPoolFull):
 		return ledger.Attempt{}, false
@@ -1012,7 +1133,7 @@ func (e *Engine) pause(t *target) { e.pauseFor(t, e.c.Pause) }
 
 func (e *Engine) pauseFor(t *target, d time.Duration) {
 	e.mu.Lock()
-	t.pauseUntil = e.c.Now().Add(d)
+	t.pauseUntil, t.notReadyPause = e.c.Now().Add(d), false
 	e.mu.Unlock()
 }
 
@@ -1037,15 +1158,38 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 		e.pause(t)
 		e.settle(ctx, a.ID, what+": "+err.Error())
 	}
+	k := e.kindOf(t)
+	if k == nil {
+		fail("its environment", fmt.Errorf("no %q environment on this machine", t.Kind))
+		return
+	}
+	// An instance the host has no room for now (a Mac's two macOS VMs are
+	// taken, by VMs burner can't see): nothing is kept of it, and it is
+	// tried again later. Not an error to tell of, and not held against the
+	// template (section 6).
+	noRoom := func(err error) bool {
+		if !errors.Is(err, env.ErrNoRoom) {
+			return false
+		}
+		e.logf("%s: %s: %v: nothing is kept of it, and it is tried again later", t.Repo, a.Handle, err)
+		e.pause(t)
+		e.settle(ctx, a.ID, "no room for it now")
+		return true
+	}
 	e.logf("%s: %s: making instance %s", t.Repo, t.Queue, a.Handle)
+	// Go's timers don't run while the machine sleeps: neither bound counts
+	// the time a Mac was asleep.
 	cctx, cancel := context.WithTimeout(ctx, e.c.CreateTimeout)
-	instanceID, err := e.c.Env.Create(cctx, a.Template, a.Handle)
+	instanceID, err := k.Env.Create(cctx, a.Template, a.Handle)
 	cancel()
 	if err != nil {
 		if errors.Is(err, env.ErrNothingMade) {
 			// The backend says nothing of it is left: the place is freed now,
 			// not after the create timeout.
 			e.c.Ledger.CreateFailed(a.ID, err.Error())
+		}
+		if noRoom(err) {
+			return
 		}
 		fail("making the instance", err)
 		return
@@ -1054,11 +1198,17 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 		fail("noting the instance", err)
 		return
 	}
-	if err := e.c.Env.Start(ctx, a.Handle); err != nil {
+	sctx, cancel := context.WithTimeout(ctx, e.c.CreateTimeout)
+	err = k.Env.Start(sctx, a.Handle)
+	cancel()
+	if err != nil {
+		if noRoom(err) {
+			return
+		}
 		fail("starting the instance", err)
 		return
 	}
-	prof, err := e.c.Env.Profile(a.Template)
+	prof, err := k.Env.Profile(a.Template)
 	if err != nil {
 		fail("the template's profile", err)
 		return
@@ -1139,7 +1289,7 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 			cancel()
 		}
 	}()
-	code, err := e.c.Env.Exec(jctx, a.Handle, RunnerCommand(prof, one.Secret), lines)
+	code, err := k.Env.Exec(jctx, a.Handle, RunnerCommand(prof, one.Secret), lines)
 	lines.flush()
 	upMu.Lock()
 	never := neverUp
@@ -1195,7 +1345,8 @@ func (e *Engine) runnerLine(t *target, a ledger.Attempt, l string) {
 	switch {
 	case strings.Contains(l, lineListening):
 		e.c.Ledger.Listening(a.ID)
-		e.logf("%s: %s: runner waits for a job", t.Repo, a.Handle)
+		e.logf("%s: %s: runner waits for a job (%s after its instance was begun)", t.Repo, a.Handle,
+			e.c.Now().Sub(a.Began).Round(100*time.Millisecond))
 	case strings.Contains(l, lineRunning):
 		e.c.Ledger.Running(a.ID)
 		// burner's own words: the job's name is the job's, and stays in the

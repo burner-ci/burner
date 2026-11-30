@@ -588,3 +588,29 @@ func TestRunnerImageExec(t *testing.T) {
 	state, _ := sh(t, "container", "inspect", "--format", "{{.State.Status}}", h2)
 	t.Logf("after the job's kill -TERM 1: %s", state)
 }
+
+// The disk Docker keeps its containers on is asked how much room it has, from
+// inside a container, and a job's container isn't made with less than it
+// needs (section 6). No probe container is left.
+func TestDiskRoom(t *testing.T) {
+	ctx := context.Background()
+	d := New(Options{MinFree: 1 << 20})
+	if err := d.Ready(ctx, AlpineRef); err != nil {
+		t.Fatalf("a megabyte of room: %v", err)
+	}
+	n, err := d.free(ctx)
+	if err != nil || n < 1<<20 {
+		t.Fatalf("free: %d, %v", n, err)
+	}
+	t.Logf("Docker's disk has %d MB left", n>>20)
+	full := New(Options{MinFree: n + 1<<40})
+	err = full.Ready(ctx, AlpineRef)
+	var nr *env.NotReady
+	if !errors.As(err, &nr) || nr.Key != "disk" {
+		t.Fatalf("a disk with a terabyte less than needed: %v", err)
+	}
+	out, err := d.run(ctx, "ps", "--all", "--quiet", "--filter", "label="+LabelRole+"=probe")
+	if err != nil || out != "" {
+		t.Fatalf("probe containers left: %q %v", out, err)
+	}
+}
