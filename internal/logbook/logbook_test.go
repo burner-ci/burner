@@ -26,6 +26,45 @@ func TestJobTextMarked(t *testing.T) {
 	if strings.Contains(got[1], strings.TrimSpace(JobMark)) {
 		t.Fatalf("burner's line carries the mark: %q", got[1])
 	}
+	for _, l := range got {
+		if strings.ContainsAny(l, "\n\r") {
+			t.Fatalf("more than one physical line: %q", l)
+		}
+	}
+	b.Job("h", strings.Repeat("x", 1000)+"END")
+	if l := b.Last(1)[0]; len(l) > 450 || !strings.HasSuffix(l, "END") {
+		t.Fatalf("a job's line not cut to its end: %d", len(l))
+	}
+}
+
+// One long line can't break the file's bound.
+func TestLongLineBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "burner.log")
+	b, _ := Open(path, Options{Max: 10000, Now: fixed})
+	b.Printf("%s", strings.Repeat("x", 1<<20))
+	b.Close()
+	if fi, _ := os.Stat(path); fi.Size() > 10000 {
+		t.Fatalf("%d bytes", fi.Size())
+	}
+}
+
+// A follower that doesn't read never blocks burner.
+func TestUnreadFollowerDoesntBlock(t *testing.T) {
+	b, _ := Open("", Options{Now: fixed})
+	_, stop := b.Follow()
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 2000; i++ {
+			b.Printf("line %d", i)
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("burner's log blocked on a follower")
+	}
 }
 
 // The file is bounded while it is written: turned over to .1 at its size.
@@ -64,4 +103,16 @@ func TestFollow(t *testing.T) {
 	}
 	stop()
 	b.Printf("two") // no follower: nothing blocks
+}
+
+// What is kept in memory is bounded too.
+func TestRingBounded(t *testing.T) {
+	b, _ := Open("", Options{Keep: 10, Now: fixed})
+	for i := 0; i < 100; i++ {
+		b.Printf("line %d", i)
+	}
+	got := b.Last(0)
+	if len(got) != 10 || !strings.HasSuffix(got[9], "line 99") {
+		t.Fatalf("%d %q", len(got), got)
+	}
 }

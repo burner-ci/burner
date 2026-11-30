@@ -167,3 +167,37 @@ func TestTokenSet(t *testing.T) {
 		t.Fatal("not removed")
 	}
 }
+
+// An error that isn't "no burner" is said as such, not taken for none running.
+func TestStatusOtherError(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "bcli")
+	defer os.RemoveAll(dir)
+	os.WriteFile(api.Socket(dir), nil, 0o600) // a file, not a socket
+	var out, errOut bytes.Buffer
+	d := Deps{Stdout: &out, Stderr: &errOut, Service: Service{Client: api.Dial(dir),
+		Ledger: func() ([]ledger.Attempt, []ledger.Entry, error) { return nil, nil, nil }}}
+	code := Run(context.Background(), []string{"status"}, d)
+	if code != 1 || strings.Contains(out.String(), "isn't running") {
+		t.Fatalf("exit %d: %s%s", code, out.String(), errOut.String())
+	}
+}
+
+// While burner starts, status says it runs.
+func TestStatusStarting(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "bcli")
+	defer os.RemoveAll(dir)
+	ln, _ := api.Listen(dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go api.Serve(ctx, ln, starting{running{}})
+	var out bytes.Buffer
+	d := Deps{Stdout: &out, Stderr: io.Discard, Service: Service{Client: api.Dial(dir)}}
+	Run(context.Background(), []string{"status"}, d)
+	if !strings.Contains(out.String(), "is starting") {
+		t.Fatal(out.String())
+	}
+}
+
+type starting struct{ running }
+
+func (starting) Status() api.Status { return api.Status{Format: api.Format, Starting: true, PID: 5} }

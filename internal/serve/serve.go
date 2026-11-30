@@ -179,6 +179,17 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	// The local API, at once: while burner starts, status says so.
+	ln, err := api.Listen(o.StateDir)
+	if err != nil {
+		return fmt.Errorf("the local API's socket: %w", err)
+	}
+	front := &frontDesk{started: time.Now(), machine: machine, book: book, settings: settings, served: served,
+		configDir: o.ConfigDir, stateDir: o.StateDir}
+	apiCtx, stopAPI := context.WithCancel(context.Background())
+	apiDone := make(chan struct{})
+	go func() { api.Serve(apiCtx, ln, front); close(apiDone) }()
+	defer func() { stopAPI(); <-apiDone }()
 	self, err := ledger.Self()
 	if err != nil {
 		return err
@@ -213,7 +224,7 @@ func Run(ctx context.Context, o Options) error {
 		return errors.New("no repository is served on linux here: burner add one first")
 	}
 	att := attention.New(settings.Attention.Command, book.Printf)
-	defer att.Wait()
+	defer att.Wait(10 * time.Second)
 	keeper := awake.New(book.Printf)
 	runners := &runnerWatch{state: filepath.Join(o.StateDir, "runner.json"), gh: f.API, att: att, log: book.Printf,
 		now: time.Now, ready: d.Ready}
@@ -239,24 +250,16 @@ func Run(ctx context.Context, o Options) error {
 		Attention: att,
 		Awake:     keeper,
 		SignIn: func(err error) bool {
-			return errors.Is(err, github.ErrToken) || errors.Is(err, token.ErrNone)
+			return errors.Is(err, github.ErrToken) || errors.Is(err, github.ErrNoToken) || errors.Is(err, token.ErrNone)
 		},
 	}
 	if o.Engine != nil {
 		o.Engine(&c)
 	}
 	eng := engine.New(c)
-	// The local API, for status, logs, env and doctor.
-	ln, err := api.Listen(o.StateDir)
-	if err != nil {
-		return fmt.Errorf("the local API's socket: %w", err)
-	}
-	svc := &service{started: time.Now(), machine: machine, eng: eng, l: l, book: book, att: att, keeper: keeper,
-		runners: runners, settings: settings, served: served, d: d, f: f, configDir: o.ConfigDir, stateDir: o.StateDir}
-	apiCtx, stopAPI := context.WithCancel(context.Background())
-	apiDone := make(chan struct{})
-	go func() { api.Serve(apiCtx, ln, svc); close(apiDone) }()
-	defer func() { stopAPI(); <-apiDone }()
+	// From now on the API serves the running burner.
+	front.serving(&service{started: front.started, machine: machine, eng: eng, l: l, book: book, att: att, keeper: keeper,
+		runners: runners, settings: settings, served: served, d: d, f: f, configDir: o.ConfigDir, stateDir: o.StateDir})
 	// Once a day, a newer runner: the next job uses it.
 	go runners.loop(ctx, eng.SetTemplate)
 	return eng.Run(ctx)

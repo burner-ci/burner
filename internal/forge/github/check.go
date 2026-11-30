@@ -37,8 +37,15 @@ func DefaultToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	tok, _, err := token.Default(dir).Get(ctx)
-	return tok, err
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrNoToken, err)
+	}
+	return tok, nil
 }
+
+// ErrNoToken is burner's token not to be had at all: none kept and gh not
+// signed in, or the one kept unreadable.
+var ErrNoToken = errors.New("burner has no token it can use")
 
 // New is a Client for github.com with burner's token.
 func New() *Client {

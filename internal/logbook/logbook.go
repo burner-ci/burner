@@ -95,9 +95,16 @@ func clean(s string) string {
 	}, s)
 }
 
+// maxLine bounds one of burner's lines: the file's bound holds whatever is
+// logged.
+const maxLine = 4096
+
 // Printf writes one of burner's lines.
 func (b *Book) Printf(format string, args ...any) {
 	line := clean(fmt.Sprintf(format, args...))
+	if len(line) > maxLine {
+		line = line[:maxLine] + " …"
+	}
 	line = strings.ReplaceAll(line, strings.TrimSpace(JobMark), "job |") // never burner's
 	b.add(b.now().Format("2006-01-02 15:04:05") + " " + line)
 }

@@ -3,10 +3,12 @@ package token
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const tok = "gho_0123456789abcdefghijABCDEFGHIJ012345"
@@ -131,5 +133,68 @@ func TestGHEnv(t *testing.T) {
 	got := ghEnv([]string{"PATH=/bin", "HOME=/h", "AWS_SECRET=x", "GH_CONFIG_DIR=/c", "BURNER_TOKEN=y", "SSH_AUTH_SOCK=/s"})
 	if strings.Join(got, " ") != "PATH=/bin HOME=/h GH_CONFIG_DIR=/c" {
 		t.Fatal(got)
+	}
+}
+
+// The token is never in a file others can read, whatever temporary file lies
+// about in the directory.
+func TestKeptFileNeverReadable(t *testing.T) {
+	dir := t.TempDir()
+	os.Chmod(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "token.tmp"), nil, 0o644)
+	os.WriteFile(filepath.Join(dir, ".token-x"), nil, 0o644)
+	s := Store{GOOS: "linux", Dir: dir, GH: noGH}
+	if err := s.Set(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(filepath.Join(dir, "token"))
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %o", fi.Mode().Perm())
+	}
+}
+
+// gh's token comes first, when gh has one, though another is kept.
+func TestGHFirst(t *testing.T) {
+	gh, _ := fakeGH(t, `echo gho_fromgh0123456789abcdefghijklmnop`)
+	s := Store{GOOS: "linux", Dir: t.TempDir(), GH: gh}
+	if err := s.Set(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	if got, from, _ := s.Get(context.Background()); got != "gho_fromgh0123456789abcdefghijklmnop" || from != FromGH {
+		t.Fatalf("%q from %q", got, from)
+	}
+}
+
+// A keychain that fails and says what it was given: the token isn't in the
+// error.
+func TestKeychainErrorHidesTheToken(t *testing.T) {
+	sec := filepath.Join(t.TempDir(), "security")
+	os.WriteFile(sec, []byte("#!/bin/sh\ncat; exit 1\n"), 0o755)
+	s := Store{GOOS: "darwin", Security: sec, GH: noGH}
+	err := s.Set(context.Background(), tok)
+	if err == nil || strings.Contains(err.Error(), tok) {
+		t.Fatalf("%v", err)
+	}
+}
+
+// Reading the secret ends with its context, without leaving input taken.
+func TestReadSecretCancelled(t *testing.T) {
+	r, w, _ := os.Pipe()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	if _, err := ReadSecret(ctx, r, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+// A file the group can read is refused as well.
+func TestGroupReadableRefused(t *testing.T) {
+	dir := t.TempDir()
+	s := Store{GOOS: "linux", Dir: dir, GH: noGH}
+	s.Set(context.Background(), tok)
+	os.Chmod(filepath.Join(dir, "token"), 0o640)
+	if _, _, err := s.Get(context.Background()); err == nil {
+		t.Fatal("a group-readable token used")
 	}
 }

@@ -96,6 +96,11 @@ func TestRunnerWatch(t *testing.T) {
 	if items := att.Items(); len(items) != 1 || items[0].Key != "runner" {
 		t.Fatalf("attention: %+v", items)
 	}
+	// A newer release today doesn't reset how long burner has been behind.
+	rel.version, rel.published = "2.341.0", now
+	if w.check(context.Background()); len(att.Items()) != 1 {
+		t.Fatalf("a newer release cleared it: %+v", att.Items())
+	}
 	pullFails = false
 	w.check(context.Background())
 	if len(att.Items()) != 0 {
@@ -119,5 +124,47 @@ func TestRunnerWatch(t *testing.T) {
 		att: att, log: t.Logf, now: time.Now, ready: w.ready}
 	if _, err := w3.check(context.Background()); err == nil {
 		t.Fatal("no runner, and no error")
+	}
+}
+
+// The daily check runs on its own, and gives the engine a newer image.
+func TestRunnerLoop(t *testing.T) {
+	rel := &fakeReleases{version: "2.338.2", published: time.Now()}
+	reg := registry(t)
+	w := &runnerWatch{state: filepath.Join(t.TempDir(), "runner.json"), gh: rel, reg: runner.Images{Base: reg.URL},
+		att: attention.New(nil, nil), log: t.Logf, now: time.Now, every: 20 * time.Millisecond,
+		ready: func(context.Context, string) error { return nil }}
+	first, _ := w.check(context.Background())
+	got := make(chan string, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.loop(ctx, func(img string) { got <- img })
+	rel.mu.Lock()
+	rel.version = "2.339.0"
+	rel.mu.Unlock()
+	select {
+	case img := <-got:
+		if img == first || !strings.Contains(img, ":2.339.0@") {
+			t.Fatal(img)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no newer image given")
+	}
+}
+
+// 20 days behind isn't on the list; 22 is.
+func TestBehindBoundary(t *testing.T) {
+	att := attention.New(nil, nil)
+	now := time.Now()
+	w := &runnerWatch{att: att, now: func() time.Time { return now }}
+	w.st = runnerState{Version: "2.338.2", Latest: "2.339.0", BehindSince: now.Add(-20 * 24 * time.Hour), Checked: now}
+	w.behind(now)
+	if len(att.Items()) != 0 {
+		t.Fatal("20 days")
+	}
+	w.st.BehindSince = now.Add(-22 * 24 * time.Hour)
+	w.behind(now)
+	if len(att.Items()) != 1 {
+		t.Fatal("22 days")
 	}
 }

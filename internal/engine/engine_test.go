@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,8 @@ type fakeEnv struct {
 	// destroyNeedsCtx: Destroy refuses an ended context, as a real backend's
 	// commands do
 	destroyNeedsCtx bool
+	templates       []string // what each Create was given
+	extraLines      []string // the runner prints these too, after listening
 }
 
 func newFakeEnv(t *testing.T, f *forgetest.Fake) *fakeEnv {
@@ -63,9 +66,10 @@ func (e *fakeEnv) Ready(context.Context, string) error {
 	defer e.mu.Unlock()
 	return e.readyErr
 }
-func (e *fakeEnv) Create(_ context.Context, _, handle string) (string, error) {
+func (e *fakeEnv) Create(_ context.Context, template, handle string) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.templates = append(e.templates, template)
 	e.live[handle] = true
 	e.kill[handle] = make(chan struct{})
 	e.made++
@@ -114,6 +118,12 @@ func (e *fakeEnv) Exec(ctx context.Context, handle string, c env.Command, out io
 		}
 		fmt.Fprintln(out, "√ Connected to GitHub")
 		fmt.Fprintln(out, lineListening)
+		e.mu.Lock()
+		extra := e.extraLines
+		e.mu.Unlock()
+		for _, l := range extra {
+			fmt.Fprintln(out, l)
+		}
 	}
 	told := false
 	for {
@@ -1044,6 +1054,12 @@ func TestNewTemplateAndJobLines(t *testing.T) {
 	if len(all) != 1 || !strings.HasSuffix(all[0].Template, strings.Repeat("c", 64)) {
 		t.Fatalf("the next attempt's template: %+v", all)
 	}
+	r.env.mu.Lock()
+	used := slices.Clone(r.env.templates)
+	r.env.mu.Unlock()
+	if len(used) != 2 || !strings.HasSuffix(used[0], strings.Repeat("b", 64)) || !strings.HasSuffix(used[1], strings.Repeat("c", 64)) {
+		t.Fatalf("the images instances were made of: %q", used)
+	}
 	h, _, _ := r.l.History(5)
 	if len(h) != 1 || !strings.HasSuffix(h[0].Template, strings.Repeat("b", 64)) {
 		t.Fatalf("the first kept its own: %+v", h)
@@ -1065,4 +1081,147 @@ func TestSnapshot(t *testing.T) {
 	if s := r.en.Snapshot()[0]; s.Repo != "octo/demo" || s.Queue != "burner-linux-m" || s.ScaleSet == 0 {
 		t.Fatalf("%+v", s)
 	}
+}
+
+// The runner's trace stays out of the job log, and the job log is bounded.
+func TestJobLogFilteredAndBounded(t *testing.T) {
+	r := newRig(t, 1)
+	var mu sync.Mutex
+	var got []string
+	r.cfg.JobLog = func(_, l string) { mu.Lock(); got = append(got, l); mu.Unlock() }
+	extra := []string{"[RUNNER 2026-11-30 INFO Terminal] WRITE LINE: x", "[WORKER 2026-11-30 INFO x] y"}
+	for i := 0; i < 400; i++ {
+		extra = append(extra, fmt.Sprintf("line %d", i))
+	}
+	r.env.extraLines = extra
+	r.start()
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("runs", func() bool { return r.job(0).State == forgetest.Running })
+	r.f.Finish(j.ID, "succeeded")
+	r.until("gone", func() bool { return r.ledgerEmpty() })
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 300 {
+		t.Fatalf("%d job lines", len(got))
+	}
+	for _, l := range got {
+		if strings.HasPrefix(l, "[RUNNER") || strings.HasPrefix(l, "[WORKER") {
+			t.Fatalf("the runner's trace in the job log: %q", l)
+		}
+	}
+}
+
+// An item clears when its cause is put right, though no job comes to check it.
+func TestAttentionClearsWithoutAJob(t *testing.T) {
+	r := newRig(t, 1)
+	att := &fakeAttention{}
+	r.cfg.Attention = att
+	r.cfg.Retry = 50 * time.Millisecond
+	r.cfg.RecheckRefused = 50 * time.Millisecond
+	r.cfg.Pause = time.Hour
+	r.env.readyErr = errors.New("Docker doesn't answer")
+	r.start()
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("raised", func() bool { return att.has("ready:docker") })
+	r.f.Cancel(j.ID) // no job any more
+	r.env.mu.Lock()
+	r.env.readyErr = nil
+	r.env.mu.Unlock()
+	r.until("cleared, no job", func() bool { return !att.has("ready:docker") })
+
+	r.until("serving", func() bool { return strings.Contains(r.log.String(), "serving scale set") })
+	r.f.AddRepo(forge.RepoInfo{ID: 99, Repo: repo, Visibility: forge.Private, Admin: true, ActionsEnabled: true})
+	r.en.admit(context.Background(), r.en.targets[0])
+	if !att.has("refused:octo/demo") {
+		t.Fatal("not refused")
+	}
+	r.f.AddRepo(forge.RepoInfo{ID: 42, Repo: repo, Visibility: forge.Private, Admin: true, ActionsEnabled: true})
+	r.until("admitted again, no job", func() bool { return !att.has("refused:octo/demo") })
+}
+
+func TestSnapshotDoesntShare(t *testing.T) {
+	r := newRig(t, 1)
+	en := New(r.cfg)
+	s := en.Snapshot()
+	s[0].Labels[0] = "changed"
+	if en.targets[0].Labels[0] != "burner-linux" {
+		t.Fatal("a snapshot changed the engine's labels")
+	}
+}
+
+// The host is held from the runner's "Running job", not before: a runner
+// that waits holds nothing.
+func TestAwakeOnlyWithAJob(t *testing.T) {
+	r := newRig(t, 1)
+	aw := &countAwake{}
+	r.cfg.Awake = aw
+	r.cfg.NoJob = time.Hour
+	r.env.aloof = true
+	r.start()
+	r.f.AddJob(repo, "burner-linux")
+	r.until("waits", func() bool { return strings.Contains(r.log.String(), "waits for a job") })
+	time.Sleep(100 * time.Millisecond)
+	if aw.held() != 0 {
+		t.Fatal("held for a runner without a job")
+	}
+}
+
+type refusingForge struct {
+	*forgetest.Fake
+	err error
+}
+
+func (f refusingForge) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error) {
+	if f.err != nil {
+		return forge.RepoInfo{}, f.err
+	}
+	return f.Fake.Check(ctx, r)
+}
+
+var errSignIn = errors.New("GitHub doesn't accept the token")
+
+// burner's sign-in failing is on the list; it clears once GitHub takes it.
+func TestSignInAttention(t *testing.T) {
+	r := newRig(t, 1)
+	att := &fakeAttention{}
+	r.cfg.Attention = att
+	r.cfg.SignIn = func(err error) bool { return errors.Is(err, errSignIn) }
+	r.cfg.Forge = refusingForge{r.f, errSignIn}
+	en := New(r.cfg)
+	en.admit(context.Background(), en.targets[0])
+	if !att.has("sign-in") {
+		t.Fatal("not raised")
+	}
+	en.c.Forge = refusingForge{r.f, nil}
+	en.admit(context.Background(), en.targets[0])
+	if att.has("sign-in") {
+		t.Fatal("not cleared")
+	}
+}
+
+// Cleanup that failed three times is on the list.
+func TestCleanupAttention(t *testing.T) {
+	r := newRig(t, 1)
+	att := &fakeAttention{}
+	r.cfg.Attention = att
+	r.cfg.Settlers.Instances = func(string) (ledger.Instances, error) { return brokenInstances{}, nil }
+	en := New(r.cfg)
+	a, _ := r.l.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: "q", Label: "burner-linux",
+		Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 1)
+	r.l.Created(a.ID, strings.Repeat("a", 64))
+	for i := 0; i < 4; i++ {
+		r.l.Settle(context.Background(), a.ID, "x", r.cfg.Settlers)
+	}
+	en.recover(context.Background(), false)
+	if !att.has("cleanup") {
+		got, _ := r.l.Get(a.ID)
+		t.Fatalf("not raised: tries %d", got.Tries)
+	}
+}
+
+type brokenInstances struct{}
+
+func (brokenInstances) Find(context.Context, string) (bool, error) { return true, nil }
+func (brokenInstances) Destroy(context.Context, string, string) error {
+	return errors.New("Docker doesn't answer")
 }

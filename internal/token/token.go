@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/burner-ci/burner/internal/fsys"
 	"github.com/burner-ci/burner/internal/tools"
 )
 
@@ -168,15 +167,52 @@ func (s Store) Set(ctx context.Context, tok string) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("keeping the token in the keychain: %v: %s", err, strings.ReplaceAll(out.String(), tok, "…"))
 		}
-		if got, _, err := s.kept(ctx); err != nil || got != tok {
+		if got, _, err := s.kept(ctx); err != nil {
 			return fmt.Errorf("the keychain didn't keep the token: %v", err)
+		} else if got != tok {
+			return errors.New("the keychain still holds another token")
 		}
 		return nil
 	}
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return err
 	}
-	return fsys.WriteFileAtomic(fsys.OS{}, s.file(), []byte(tok+"\n"))
+	return writePrivate(s.file(), []byte(tok+"\n"))
+}
+
+// writePrivate writes a file only the user can read, atomically: through a
+// temporary file of its own, made 0600 before anything is written to it, so
+// the token is never in a file others can read, whatever lies about.
+func writePrivate(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".token-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 // Remove forgets the token burner keeps. None kept is success.
@@ -237,8 +273,9 @@ func ghEnv(env []string) []string {
 }
 
 // ReadSecret reads one line from in, the token, without echo when in is a
-// terminal (it prompts on prompt, then). Piped, it reads it as it comes.
-func ReadSecret(in *os.File, prompt io.Writer) (string, error) {
+// terminal (it prompts on prompt, then). Piped, it reads it as it comes. Echo
+// is back on when it returns, ctx's end included (Ctrl-C).
+func ReadSecret(ctx context.Context, in *os.File, prompt io.Writer) (string, error) {
 	restore, err := noEcho(in)
 	if err == nil {
 		fmt.Fprint(prompt, "GitHub token (it isn't shown): ")
@@ -247,6 +284,24 @@ func ReadSecret(in *os.File, prompt io.Writer) (string, error) {
 			fmt.Fprintln(prompt)
 		}()
 	}
+	type result struct {
+		s   string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := readLine(in)
+		done <- result{s, err}
+	}()
+	select {
+	case r := <-done:
+		return r.s, r.err
+	case <-ctx.Done():
+		return "", ctx.Err() // echo is put back by the deferred restore
+	}
+}
+
+func readLine(in io.Reader) (string, error) {
 	var b []byte
 	buf := make([]byte, 1)
 	for len(b) < 4096 {

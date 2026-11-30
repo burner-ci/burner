@@ -57,6 +57,11 @@ func status(ctx context.Context, args []string, d Deps) error {
 		return err
 	}
 	w := d.Stdout
+	if s.Starting {
+		fmt.Fprintf(w, "burner is starting here: process %d, since %s, machine %s ('burner logs' shows how far it is).\n",
+			s.PID, s.Started.Format(time.DateTime), s.Machine)
+		return nil
+	}
 	fmt.Fprintf(w, "burner runs here: process %d, since %s, machine %s.\n", s.PID, s.Started.Format(time.DateTime), s.Machine)
 	r := s.Runner
 	fmt.Fprintf(w, "Runner %s (%s).", r.Version, r.Image)
@@ -146,8 +151,8 @@ func logs(ctx context.Context, args []string, d Deps) error {
 			follow = true
 		case a == "-n" && i+1 < len(args):
 			v, err := strconv.Atoi(args[i+1])
-			if err != nil || v < 0 {
-				return &usageError{"-n takes a number of lines"}
+			if err != nil || v < 1 {
+				return &usageError{"-n takes a number of lines, 1 or more"}
 			}
 			n, i = v, i+1
 		default:
@@ -208,7 +213,7 @@ func envCmd(ctx context.Context, args []string, d Deps) error {
 	}
 	checks, err := d.Service.Client.EnvCheck(ctx)
 	if errors.Is(err, api.ErrNotRunning) {
-		fmt.Fprintln(d.Stdout, notRunning+" Checked from here, with the newest runner:")
+		fmt.Fprintln(d.Stdout, notRunning+" Checked from here:")
 		checks, err = d.Service.EnvCheck(ctx), nil
 	}
 	if err != nil {

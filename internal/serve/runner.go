@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -28,8 +29,11 @@ type runnerState struct {
 	Checked         time.Time `json:"checked,omitzero"` // the last check that worked
 	Latest          string    `json:"latest,omitempty"`
 	LatestPublished time.Time `json:"latest_published,omitzero"`
-	CheckErr        string    `json:"check_error,omitempty"`
-	NextCheck       time.Time `json:"-"`
+	// BehindSince is when the first release newer than the one used came out,
+	// kept while burner stays behind: a later release doesn't reset it.
+	BehindSince time.Time `json:"behind_since,omitzero"`
+	CheckErr    string    `json:"check_error,omitempty"`
+	NextCheck   time.Time `json:"-"`
 }
 
 // runnerWatch checks for a newer runner at start and once a day after.
@@ -80,6 +84,9 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 		w.st.CheckErr = err.Error()
 	default:
 		w.st.Checked, w.st.Latest, w.st.LatestPublished, w.st.CheckErr = now, rel.Version, rel.Published, ""
+		if rel.Version != w.st.Version && w.st.Version != "" && w.st.BehindSince.IsZero() {
+			w.st.BehindSince = rel.Published
+		}
 	}
 	cur := w.st.Image
 	w.mu.Unlock()
@@ -94,7 +101,7 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 			if cur != "" {
 				w.log("a newer runner: %s, from the next job (was %s)", rel.Version, w.st.Version)
 			}
-			w.st.Version, w.st.Image = rel.Version, img
+			w.st.Version, w.st.Image, w.st.BehindSince = rel.Version, img, time.Time{}
 			w.mu.Unlock()
 		}
 	}
@@ -118,7 +125,7 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 // long. w is locked.
 func (w *runnerWatch) behind(now time.Time) {
 	switch {
-	case w.st.Latest != "" && w.st.Latest != w.st.Version && now.Sub(w.st.LatestPublished) > Behind:
+	case w.st.Latest != "" && w.st.Latest != w.st.Version && !w.st.BehindSince.IsZero() && now.Sub(w.st.BehindSince) > Behind:
 		w.att.Raise("runner", fmt.Sprintf("burner's runner %s is more than %d days behind the latest release, %s, which it "+
 			"can't get (%s)", w.st.Version, int(Behind.Hours()/24), w.st.Latest, w.st.CheckErr),
 			"burner env check says why; GitHub stops sending jobs to a runner 30 days behind")
@@ -138,17 +145,33 @@ func (w *runnerWatch) loop(ctx context.Context, use func(string)) {
 		every = 24 * time.Hour
 	}
 	for {
+		// A check that failed is tried again in an hour, not a day.
+		wait := every
 		w.mu.Lock()
-		w.st.NextCheck = w.now().Add(every)
+		if w.st.CheckErr != "" && wait > time.Hour {
+			wait = time.Hour
+		}
+		w.st.NextCheck = w.now().Add(wait)
 		w.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(every):
+		case <-time.After(wait):
 		}
 		before := w.status().Image
 		if img, err := w.check(ctx); err == nil && img != before {
 			use(img)
 		}
 	}
+}
+
+// LastRunner is the runner image burner used last, from its state directory:
+// empty when none is known.
+func LastRunner(stateDir string) string {
+	var st runnerState
+	b, err := os.ReadFile(filepath.Join(stateDir, "runner.json"))
+	if err != nil || json.Unmarshal(b, &st) != nil {
+		return ""
+	}
+	return st.Image
 }

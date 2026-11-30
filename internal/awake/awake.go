@@ -6,7 +6,6 @@
 package awake
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -15,11 +14,12 @@ import (
 
 // Keeper holds the host awake for its jobs.
 type Keeper struct {
-	mu   sync.Mutex
-	n    int
-	cmd  *exec.Cmd
-	argv func() []string // the holder's command; nil: none on this system
-	log  func(format string, args ...any)
+	mu    sync.Mutex
+	n     int
+	cmd   *exec.Cmd
+	argv  func() []string // the holder's command; nil: none on this system
+	log   func(format string, args ...any)
+	tries int // holders that ended on their own, started again
 }
 
 // New is the keeper of this system, logging with log.
@@ -42,7 +42,23 @@ func (k *Keeper) Hold() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.n++
-	if k.n == 1 && k.argv != nil {
+	k.start()
+}
+
+// restart is Hold for a holder that ended while jobs run; k is locked.
+func (k *Keeper) restart() {
+	if k.tries >= 3 {
+		k.n++ // counted, not held: three holders ended on their own
+		return
+	}
+	k.tries++
+	k.n++
+	k.start()
+}
+
+// start starts the holder if none runs and a job does; k is locked.
+func (k *Keeper) start() {
+	if k.n >= 1 && k.cmd == nil && k.argv != nil {
 		a := k.argv()
 		cmd := exec.Command(a[0], a[1:]...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
@@ -52,7 +68,20 @@ func (k *Keeper) Hold() {
 			return
 		}
 		k.cmd = cmd
-		go cmd.Wait()
+		go func() {
+			cmd.Wait()
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			if k.cmd == cmd {
+				// It ended on its own: not held any more, and said so.
+				k.cmd = nil
+				k.log("the host isn't kept awake any more: %s ended", a[0])
+				if k.n > 0 {
+					k.n-- // the next Hold starts another
+					k.restart()
+				}
+			}
+		}()
 	}
 }
 
@@ -81,5 +110,3 @@ func (k *Keeper) Held() (bool, int) {
 }
 
 var pid = strconv.Itoa(os.Getpid())
-
-func describe(argv []string) string { return fmt.Sprint(argv) }

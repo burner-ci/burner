@@ -103,3 +103,21 @@ func TestNewerFormatRefused(t *testing.T) {
 }
 
 var _ = time.Second
+
+// The client checks the format of every answer: a newer burner's is refused.
+func TestClientRefusesNewerFormat(t *testing.T) {
+	dir := shortDir(t)
+	ln, err := Listen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Burner-Format", "2")
+		w.Write([]byte(`{"format":2,"data":{}}`))
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+	if _, err := Dial(dir).Status(context.Background()); err == nil || !strings.Contains(err.Error(), "newer") {
+		t.Fatal(err)
+	}
+}

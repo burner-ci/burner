@@ -30,6 +30,12 @@ type List struct {
 	log     func(format string, args ...any)
 	now     func() time.Time
 	wg      sync.WaitGroup
+	queue   chan job // the command runs one at a time, in order
+}
+
+type job struct {
+	event string
+	it    Item
 }
 
 // New is a list that runs command (none: nothing runs) on each change, and
@@ -38,7 +44,11 @@ func New(command []string, log func(format string, args ...any)) *List {
 	if log == nil {
 		log = func(string, ...any) {}
 	}
-	return &List{items: map[string]Item{}, command: command, log: log, now: time.Now}
+	l := &List{items: map[string]Item{}, command: command, log: log, now: time.Now, queue: make(chan job, 256)}
+	if len(command) > 0 {
+		go l.worker()
+	}
+	return l
 }
 
 // Raise puts an item on the list, or updates its words; the command runs
@@ -98,8 +108,15 @@ func (l *List) Items() []Item {
 	return out
 }
 
-// Wait waits for the commands under way.
-func (l *List) Wait() { l.wg.Wait() }
+// Wait waits for the commands under way, d at most.
+func (l *List) Wait(d time.Duration) {
+	done := make(chan struct{})
+	go func() { l.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(d):
+	}
+}
 
 // Env is what the command gets: what it needs to know of the item and to
 // run, and nothing of burner's (no token, none of burner's environment).
@@ -119,18 +136,30 @@ func (l *List) run(event string, it Item) {
 		return
 	}
 	l.wg.Add(1)
-	go func() {
-		defer l.wg.Done()
+	select {
+	case l.queue <- job{event, it}:
+	default:
+		l.wg.Done()
+		l.log("the attention command is behind: %s %s not told", event, it.Key)
+	}
+}
+
+// worker runs the command for each change in turn: a "cleared" never comes
+// before its "appeared".
+func (l *List) worker() {
+	for j := range l.queue {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
 		cmd := exec.CommandContext(ctx, l.command[0], l.command[1:]...)
-		cmd.Env = Env(event, it)
+		cmd.Env = Env(j.event, j.it)
 		cmd.Dir = "/"
+		cmd.WaitDelay = 5 * time.Second // a child left holding its output doesn't hold burner
 		if out, err := cmd.CombinedOutput(); err != nil {
 			if len(out) > 300 {
 				out = out[len(out)-300:]
 			}
-			l.log("the attention command failed (%s %s): %v: %s", event, it.Key, err, out)
+			l.log("the attention command failed (%s %s): %v: %s", j.event, j.it.Key, err, out)
 		}
-	}()
+		cancel()
+		l.wg.Done()
+	}
 }

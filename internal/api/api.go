@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/burner-ci/burner/internal/attention"
@@ -34,6 +35,7 @@ func Socket(stateDir string) string { return filepath.Join(stateDir, "burner.soc
 // Status is what `burner status` shows.
 type Status struct {
 	Format    int                  `json:"format"`
+	Starting  bool                 `json:"starting,omitempty"` // burner runs, and isn't serving yet
 	PID       int                  `json:"pid"`
 	Started   time.Time            `json:"started"`
 	Machine   string               `json:"machine"`
@@ -108,12 +110,20 @@ func Listen(stateDir string) (net.Listener, error) {
 		return nil, err
 	}
 	path := Socket(stateDir)
-	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+	c, err := net.DialTimeout("unix", path, time.Second)
+	switch {
+	case err == nil:
 		c.Close()
 		return nil, ErrRunning
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	case errors.Is(err, syscall.ECONNREFUSED):
+		// A socket nobody listens on: left by a burner that ended.
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT):
+	default:
+		// Something answers, or may: a busy burner is not a stale one.
+		return nil, fmt.Errorf("%w (%v)", ErrRunning, err)
 	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {
@@ -237,11 +247,7 @@ func (c *Client) do(ctx context.Context, method, path string, v any) error {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		var ne *net.OpError
-		if errors.As(err, &ne) || errors.Is(err, os.ErrNotExist) {
-			return ErrNotRunning
-		}
-		return err
+		return dialErr(err)
 	}
 	defer resp.Body.Close()
 	if err := checkFormat(resp); err != nil {
@@ -300,11 +306,7 @@ func (c *Client) Follow(ctx context.Context, n int, w io.Writer) error {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		var ne *net.OpError
-		if errors.As(err, &ne) {
-			return ErrNotRunning
-		}
-		return err
+		return dialErr(err)
 	}
 	defer resp.Body.Close()
 	if err := checkFormat(resp); err != nil {
@@ -319,4 +321,13 @@ func (c *Client) Follow(ctx context.Context, n int, w io.Writer) error {
 		return nil
 	}
 	return sc.Err()
+}
+
+// dialErr is ErrNotRunning when nothing listens on the socket (none there, or
+// one left by a burner that ended); any other failure is said as it is.
+func dialErr(err error) error {
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) || errors.Is(err, os.ErrNotExist) {
+		return ErrNotRunning
+	}
+	return fmt.Errorf("asking the burner running here: %w", err)
 }

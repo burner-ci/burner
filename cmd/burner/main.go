@@ -62,7 +62,7 @@ func main() {
 		},
 		Service:    local(dir, state),
 		Tokens:     token.Default(dir),
-		ReadSecret: func(prompt io.Writer) (string, error) { return token.ReadSecret(os.Stdin, prompt) },
+		ReadSecret: func(prompt io.Writer) (string, error) { return token.ReadSecret(ctx, os.Stdin, prompt) },
 	}))
 }
 
@@ -102,11 +102,22 @@ func local(configDir, stateDir string) cli.Service {
 			return serve.Envs(settings, served), nil
 		},
 		EnvCheck: func(ctx context.Context) []api.Check {
+			// The newest runner; or, when GitHub or the registry can't be
+			// asked, the one burner used last.
+			var out []api.Check
 			template := ""
-			if rel, err := runner.Latest(ctx, github.New()); err == nil {
-				template, _ = runner.Images{Base: runner.Registry}.Image(ctx, rel.Version)
+			rel, err := runner.Latest(ctx, github.New())
+			if err == nil {
+				template, err = runner.Images{Base: runner.Registry}.Image(ctx, rel.Version)
 			}
-			return serve.EnvCheck(ctx, docker.New(docker.Options{}), template)
+			if err != nil {
+				detail := "the newest runner can't be asked for: " + err.Error()
+				if img := serve.LastRunner(stateDir); img != "" {
+					template, detail = img, detail+"; checked with the one burner used last"
+				}
+				out = append(out, api.Check{Name: "runner", Detail: detail})
+			}
+			return append(out, serve.EnvCheck(ctx, docker.New(docker.Options{}), template)...)
 		},
 		Doctor: func(ctx context.Context) []api.Check { return serve.Doctor(ctx, configDir, stateDir) },
 	}

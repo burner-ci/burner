@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/burner-ci/burner/internal/api"
@@ -25,6 +26,59 @@ import (
 	"github.com/burner-ci/burner/internal/token"
 	"github.com/burner-ci/burner/internal/tools"
 )
+
+// frontDesk answers the API from the moment burner runs: while it starts, from
+// what it has; then from the service.
+type frontDesk struct {
+	mu        sync.Mutex
+	svc       *service
+	started   time.Time
+	machine   string
+	book      *logbook.Book
+	settings  *config.Settings
+	served    *config.Served
+	configDir string
+	stateDir  string
+}
+
+func (f *frontDesk) serving(s *service) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.svc = s
+}
+
+func (f *frontDesk) get() *service {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.svc
+}
+
+func (f *frontDesk) Status() api.Status {
+	if s := f.get(); s != nil {
+		return s.Status()
+	}
+	return api.Status{Format: api.Format, Starting: true, PID: os.Getpid(), Started: f.started, Machine: f.machine}
+}
+
+func (f *frontDesk) Logs(n int) []string             { return f.book.Last(n) }
+func (f *frontDesk) Follow() (<-chan string, func()) { return f.book.Follow() }
+func (f *frontDesk) Envs() []api.Env                 { return Envs(f.settings, f.served) }
+
+func (f *frontDesk) EnvCheck(ctx context.Context) []api.Check {
+	if s := f.get(); s != nil {
+		return s.EnvCheck(ctx)
+	}
+	return append([]api.Check{{Name: "burner run", OK: true, Detail: "starting"}},
+		EnvCheck(ctx, docker.New(docker.Options{}), LastRunner(f.stateDir))...)
+}
+
+func (f *frontDesk) Doctor(ctx context.Context) []api.Check {
+	if s := f.get(); s != nil {
+		return s.Doctor(ctx)
+	}
+	return append(Doctor(ctx, f.configDir, f.stateDir), api.Check{Name: "burner run", OK: true,
+		Detail: fmt.Sprintf("starting (process %d)", os.Getpid())})
+}
 
 // service is what the local API serves: a running burner.
 type service struct {
@@ -108,19 +162,26 @@ func EnvCheck(ctx context.Context, d *docker.Docker, template string) []api.Chec
 	if err != nil {
 		return append(out, api.Check{Name: "linux", Detail: "docker: " + err.Error() + " (install Docker Desktop, or docker on Linux)"})
 	}
-	if template == "" {
-		out = append(out, api.Check{Name: "linux", Detail: "no runner image known yet (burner run finds the newest)"})
-		return out
-	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	if err := d.Ready(ctx, template); err != nil {
+	if template == "" {
+		// No runner to check with: Docker answering, at least.
+		cmd := exec.CommandContext(ctx, p, "version", "--format", "{{.Server.Version}}")
+		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME=" + os.Getenv("HOME")}
+		if v, err := cmd.Output(); err != nil {
+			out = append(out, api.Check{Name: "linux", Detail: fmt.Sprintf("Docker doesn't answer (docker at %s): %v", p, err)})
+		} else {
+			out = append(out, api.Check{Name: "linux", Detail: fmt.Sprintf("Docker %s answers (%s), but no runner image is known "+
+				"to check with: burner run finds the newest", strings.TrimSpace(string(v)), p)})
+		}
+	} else if err := d.Ready(ctx, template); err != nil {
 		out = append(out, api.Check{Name: "linux", Detail: fmt.Sprintf("can't take a job: %v (docker at %s)", err, p)})
 	} else {
 		out = append(out, api.Check{Name: "linux", OK: true, Detail: fmt.Sprintf("ready: Docker answers (%s), the runner image %s is here, "+
 			"and so is the network rule's holder", p, template)})
 	}
-	out = append(out, api.Check{Name: "linux-vm", Detail: "not built yet"}, api.Check{Name: "macos", Detail: "not built yet"})
+	// Not built: said, not counted as wrong.
+	out = append(out, api.Check{Name: "linux-vm", OK: true, Detail: "not built yet"}, api.Check{Name: "macos", OK: true, Detail: "not built yet"})
 	return out
 }
 
