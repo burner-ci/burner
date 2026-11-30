@@ -42,6 +42,7 @@ func (running) Envs() []api.Env {
 func (running) EnvCheck(context.Context) []api.Check {
 	return []api.Check{{Name: "linux", OK: true, Detail: "ready"}}
 }
+func (running) Stop(string) error { return nil }
 func (running) Doctor(context.Context) []api.Check {
 	return []api.Check{{Name: "sign-in", OK: false, Detail: "refused"}}
 }

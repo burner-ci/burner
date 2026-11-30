@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -39,12 +40,29 @@ type frontDesk struct {
 	served    *config.Served
 	configDir string
 	stateDir  string
+	ident     Identity
+	cancel    context.CancelFunc // ends burner run while it starts
+	stopped   bool               // a stop was asked while it started
 }
 
-func (f *frontDesk) serving(s *service) {
+// serving hands the API over to the running burner, unless a stop was asked
+// while it started: then false, and burner ends instead of serving. Under the
+// same lock as Stop, so a stop is either the start's or the engine's.
+func (f *frontDesk) serving(s *service) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.stopped {
+		return false
+	}
 	f.svc = s
+	return true
+}
+
+// stopAsked is whether a stop was asked while burner started.
+func (f *frontDesk) stopAsked() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped
 }
 
 func (f *frontDesk) get() *service {
@@ -57,7 +75,31 @@ func (f *frontDesk) Status() api.Status {
 	if s := f.get(); s != nil {
 		return s.Status()
 	}
-	return api.Status{Format: api.Format, Starting: true, PID: os.Getpid(), Started: f.started, Machine: f.machine}
+	st := api.Status{Format: api.Format, Starting: true, PID: os.Getpid(), Started: f.started, Machine: f.machine}
+	f.ident.put(&st)
+	return st
+}
+
+func (id Identity) put(st *api.Status) {
+	st.Version, st.Binary, st.BinarySum, st.ConfigSum, st.Service = id.Version, id.Binary, id.BinarySum, id.ConfigSum, id.Service
+	st.Token = github.TokenFrom()
+}
+
+// Stop while burner starts: no job can be under way, and none is taken; what
+// recovery hasn't settled stays owed for the next start.
+func (f *frontDesk) Stop(mode string) error {
+	f.mu.Lock()
+	s := f.svc
+	if s == nil {
+		f.stopped = true
+		f.cancel()
+	}
+	f.mu.Unlock()
+	if s != nil {
+		return s.Stop(mode)
+	}
+	f.book.Printf("stopping while starting, as asked (%s)", mode)
+	return nil
 }
 
 func (f *frontDesk) Logs(n int) []string             { return f.book.Last(n) }
@@ -96,11 +138,17 @@ type service struct {
 	f         *github.Forge
 	configDir string
 	stateDir  string
+	ident     Identity
+}
+
+func (s *service) Stop(mode string) error {
+	return s.eng.Drain(mode == api.StopIdle)
 }
 
 func (s *service) Status() api.Status {
 	st := api.Status{Format: api.Format, PID: os.Getpid(), Started: s.started, Machine: s.machine,
-		Runner: s.runners.status(), Targets: s.eng.Snapshot(), Attention: s.att.Items()}
+		Runner: s.runners.status(), Targets: s.eng.Snapshot(), Attention: s.att.Items(), Draining: s.eng.Draining()}
+	s.ident.put(&st)
 	st.Awake, _ = s.keeper.Held()
 	st.Attempts, _ = s.l.Attempts()
 	st.History, _, _ = s.l.History(10)
@@ -195,7 +243,15 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 	if p, err := tools.Find("gh"); err == nil {
 		add("gh", true, "found at %s", p)
 	} else {
-		add("gh", true, "not installed: burner uses the token it keeps ('burner token set')")
+		add("gh", true, "not installed: burner uses the token set with 'burner token set'")
+	}
+	if runtime.GOOS == "darwin" {
+		const sec = "/usr/bin/security"
+		if fi, err := os.Stat(sec); err == nil && fi.Mode()&0o111 != 0 {
+			add("security", true, "found at %s (the keychain, for the token set with 'burner token set')", sec)
+		} else {
+			add("security", false, "%s: %v", sec, err)
+		}
 	}
 	tok, from, err := token.Default(configDir).Get(ctx)
 	switch {
@@ -210,9 +266,9 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 		c := github.New()
 		c.Token = func(context.Context) (string, error) { return tok, nil }
 		if err := c.Get(ctx, "/rate_limit", &rl); err != nil {
-			add("sign-in", false, "a token from %s, which GitHub refuses: %v", from, err)
+			add("sign-in", false, "%s, which GitHub refuses: %v", tokenWords(from), err)
 		} else {
-			add("sign-in", true, "a token from %s, which GitHub takes (%d of %d calls left this hour)", from,
+			add("sign-in", true, "%s, which GitHub takes (%d of %d calls left this hour)", tokenWords(from),
 				rl.Resources.Core.Remaining, rl.Resources.Core.Limit)
 		}
 	}
@@ -227,6 +283,7 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 			add("docker", true, "found at %s, server %s", p, strings.TrimSpace(string(v)))
 		}
 	}
+	add("awake", true, "while a job runs, burner holds off %s", awake.Holds())
 	if _, err := os.Stat(filepath.Join(stateDir, "ledger.json")); errors.Is(err, os.ErrNotExist) {
 		add("state", true, "%s: no ledger yet (burner run makes it)", stateDir)
 	} else if fi, err := os.Stat(stateDir); err == nil && fi.Mode().Perm()&0o077 != 0 {
@@ -275,4 +332,12 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 		}
 	}
 	return out
+}
+
+// tokenWords says which token burner uses, never its value.
+func tokenWords(from string) string {
+	if from == token.FromGH {
+		return "gh's token (none set with burner token set)"
+	}
+	return "the token set with burner token set, from the " + from
 }

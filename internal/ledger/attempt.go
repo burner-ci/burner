@@ -71,6 +71,9 @@ type Attempt struct {
 	JobEnded bool   `json:"job_ended,omitzero"` // the forge said the runner's job ended
 	Settling bool   `json:"settling,omitzero"`  // no more lifecycle steps: only cleanup
 	Outcome  string `json:"outcome,omitzero"`
+	// Told: the outcome is the forge's word (succeeded, failed, …), which no
+	// later outcome of burner's replaces.
+	Told bool `json:"told,omitzero"`
 
 	Owner Owner `json:"owner"`
 

@@ -5,6 +5,8 @@ package serve
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
 
 	"errors"
@@ -14,6 +16,7 @@ import (
 	"github.com/burner-ci/burner/internal/awake"
 	"github.com/burner-ci/burner/internal/logbook"
 	"github.com/burner-ci/burner/internal/token"
+	"github.com/burner-ci/burner/internal/tools"
 	"io"
 	"os"
 	"path/filepath"
@@ -44,7 +47,17 @@ type Options struct {
 	Targets func(machine string, defaults []engine.Target) []engine.Target
 	// Engine adjusts the engine's settings before it runs.
 	Engine func(*engine.Config)
+	// Version is the binary's, for status.
+	Version string
 }
+
+// ServiceEnv names the service manager burner runs under, set in the
+// LaunchAgent's or the unit's environment ("launchd", "systemd"); absent in
+// the foreground.
+const ServiceEnv = "BURNER_SERVICE"
+
+// Tools are the programs burner runs, found without a login shell's PATH.
+var Tools = []string{"docker", "gh"}
 
 // StateDir is where the ledger, the lock and this machine's name are:
 // $XDG_STATE_HOME/burner, or ~/.local/state/burner.
@@ -149,18 +162,11 @@ func Targets(served *config.Served, machine, goarch string, out io.Writer) []eng
 // LogFile is burner's log in a state directory.
 func LogFile(stateDir string) string { return filepath.Join(stateDir, "burner.log") }
 
-// Run serves until ctx ends.
-func Run(ctx context.Context, o Options) error {
+// Run serves until ctx ends, or until a stop asked through the API (Drain)
+// finds no job under way.
+func Run(ctx context.Context, o Options) (err error) {
 	if o.Out == nil {
 		o.Out = os.Stdout
-	}
-	settings, err := config.LoadSettings(fsys.OS{}, o.ConfigDir)
-	if err != nil {
-		return err
-	}
-	served, err := config.LoadServed(fsys.OS{}, o.ConfigDir)
-	if err != nil {
-		return err
 	}
 	if err := os.MkdirAll(o.StateDir, 0o700); err != nil {
 		return err
@@ -175,6 +181,36 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	defer book.Close()
+	var front *frontDesk
+	// Why burner stopped is in its log: under a service, nobody sees its
+	// standard error. A stop asked while it started is a stop as asked, not
+	// an error: exit 0, which the system doesn't restart.
+	defer func() {
+		if front != nil && front.stopAsked() {
+			err = nil
+		}
+		if err != nil {
+			book.Printf("burner stopped: %v", err)
+		}
+	}()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, t := range tools.ExtendPath(Tools...) {
+		if t.Err != nil {
+			book.Printf("burner: %s: %v", t.Name, t.Err)
+		} else {
+			book.Printf("burner: %s found at %s", t.Name, t.Path)
+		}
+	}
+	settings, err := config.LoadSettings(fsys.OS{}, o.ConfigDir)
+	if err != nil {
+		return err
+	}
+	served, err := config.LoadServed(fsys.OS{}, o.ConfigDir)
+	if err != nil {
+		return err
+	}
+	ident := identity(o)
 	machine, err := Machine(o.StateDir)
 	if err != nil {
 		return err
@@ -184,8 +220,8 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return fmt.Errorf("the local API's socket: %w", err)
 	}
-	front := &frontDesk{started: time.Now(), machine: machine, book: book, settings: settings, served: served,
-		configDir: o.ConfigDir, stateDir: o.StateDir}
+	front = &frontDesk{started: time.Now(), machine: machine, book: book, settings: settings, served: served,
+		configDir: o.ConfigDir, stateDir: o.StateDir, ident: ident, cancel: cancel}
 	apiCtx, stopAPI := context.WithCancel(context.Background())
 	apiDone := make(chan struct{})
 	go func() { api.Serve(apiCtx, ln, front); close(apiDone) }()
@@ -223,8 +259,9 @@ func Run(ctx context.Context, o Options) error {
 	if len(targets) == 0 {
 		return errors.New("no repository is served on linux here: burner add one first")
 	}
+	stop := StopBudget(ident.Service)
 	att := attention.New(settings.Attention.Command, book.Printf)
-	defer att.Wait(10 * time.Second)
+	defer att.Wait(stop.Attention)
 	keeper := awake.New(book.Printf)
 	runners := &runnerWatch{state: filepath.Join(o.StateDir, "runner.json"), gh: f.API, att: att, log: book.Printf,
 		now: time.Now, ready: d.Ready}
@@ -252,14 +289,20 @@ func Run(ctx context.Context, o Options) error {
 		SignIn: func(err error) bool {
 			return errors.Is(err, github.ErrToken) || errors.Is(err, github.ErrNoToken) || errors.Is(err, token.ErrNone)
 		},
+		StopWait:  stop.Cleanup,
+		StopGrace: stop.Grace,
 	}
 	if o.Engine != nil {
 		o.Engine(&c)
 	}
 	eng := engine.New(c)
-	// From now on the API serves the running burner.
-	front.serving(&service{started: front.started, machine: machine, eng: eng, l: l, book: book, att: att, keeper: keeper,
-		runners: runners, settings: settings, served: served, d: d, f: f, configDir: o.ConfigDir, stateDir: o.StateDir})
+	// From now on the API serves the running burner; or, if a stop was asked
+	// while it started, nothing is served and burner ends.
+	if !front.serving(&service{started: front.started, machine: machine, eng: eng, l: l, book: book, att: att, keeper: keeper,
+		runners: runners, settings: settings, served: served, d: d, f: f, configDir: o.ConfigDir, stateDir: o.StateDir,
+		ident: ident}) {
+		return nil
+	}
 	// Once a day, a newer runner: the next job uses it.
 	go runners.loop(ctx, eng.SetTemplate)
 	return eng.Run(ctx)
@@ -282,4 +325,67 @@ func Settlers(d ledger.Instances, f *github.Forge) ledger.Settlers {
 			return f.LedgerRunners(), nil
 		},
 	}
+}
+
+// Identity is what status says of the running binary and how it runs.
+type Identity struct {
+	Version, Binary, BinarySum, ConfigSum, Service string
+}
+
+func identity(o Options) Identity {
+	id := Identity{Version: o.Version, Service: os.Getenv(ServiceEnv), ConfigSum: ConfigSum(o.ConfigDir)}
+	if p, err := os.Executable(); err == nil {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			p = r
+		}
+		id.Binary = p
+		id.BinarySum, _ = FileSum(p)
+	}
+	return id
+}
+
+// FileSum is a file's SHA-256, in hex.
+func FileSum(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ConfigSum is the SHA-256 of config.toml and repos.toml together (a missing
+// one counts as empty): a changed config has another.
+func ConfigSum(configDir string) string {
+	h := sha256.New()
+	for _, name := range []string{"config.toml", "repos.toml"} {
+		b, _ := os.ReadFile(filepath.Join(configDir, name))
+		fmt.Fprintf(h, "%s %d\n", name, len(b))
+		h.Write(b)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Stop is how long burner's stop waits, at most: for the jobs' cleanup, for
+// the goroutines after it, and for the attention command's last run.
+type Stop struct{ Cleanup, Grace, Attention time.Duration }
+
+// Total is the longest burner takes to stop, with a few seconds for the API's
+// own shutdown.
+func (s Stop) Total() time.Duration { return s.Cleanup + s.Grace + s.Attention + 3*time.Second }
+
+// StopBudget is burner's stop wait under a service manager (section 6). launchd
+// kills an agent at most 60 seconds after its SIGTERM (an ExitTimeOut above 60
+// is read as 60, and 0 is a kill at once), so under launchd burner's stop fits
+// in 50; elsewhere, 90 seconds of cleanup and 45 more. What isn't done stays
+// owed in the ledger, for the next start.
+func StopBudget(serviceName string) Stop {
+	if serviceName == "launchd" {
+		return Stop{Cleanup: 30 * time.Second, Grace: 10 * time.Second, Attention: 5 * time.Second}
+	}
+	return Stop{Cleanup: 90 * time.Second, Grace: 45 * time.Second, Attention: 10 * time.Second}
 }

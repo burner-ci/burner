@@ -4,14 +4,28 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/burner-ci/burner/internal/engine"
 )
 
-type fakeService struct{ follow chan string }
+type fakeService struct {
+	follow chan string
+	stops  []string
+}
+
+func (f *fakeService) Stop(mode string) error {
+	f.stops = append(f.stops, mode)
+	if mode == StopIdle {
+		return fmt.Errorf("%w: octo/demo (burner-linux-abc)", engine.ErrBusy)
+	}
+	return nil
+}
 
 func (f *fakeService) Status() Status                   { return Status{Format: Format, Machine: "m1", PID: 7} }
 func (f *fakeService) Logs(n int) []string              { return []string{"a", "b", "c"}[3-min(n, 3):] }
@@ -118,6 +132,36 @@ func TestClientRefusesNewerFormat(t *testing.T) {
 	go srv.Serve(ln)
 	defer srv.Close()
 	if _, err := Dial(dir).Status(context.Background()); err == nil || !strings.Contains(err.Error(), "newer") {
+		t.Fatal(err)
+	}
+}
+
+// A stop is asked, and one refused for a job under way says which.
+func TestStop(t *testing.T) {
+	dir := shortDir(t)
+	ln, err := Listen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fs := &fakeService{}
+	go Serve(ctx, ln, fs)
+	c := Dial(dir)
+	if err := c.Stop(context.Background(), StopWait); err != nil {
+		t.Fatal(err)
+	}
+	err = c.Stop(context.Background(), StopIdle)
+	if !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "octo/demo (burner-linux-abc)") || strings.Count(err.Error(), "under way") != 1 {
+		t.Fatal(err)
+	}
+	if err := c.Stop(context.Background(), "now"); err == nil {
+		t.Fatal("an unknown mode taken")
+	}
+	if strings.Join(fs.stops, ",") != "wait,idle" {
+		t.Fatal(fs.stops)
+	}
+	if err := Dial(shortDir(t)).Stop(context.Background(), StopWait); !errors.Is(err, ErrNotRunning) {
 		t.Fatal(err)
 	}
 }

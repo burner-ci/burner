@@ -35,7 +35,7 @@ type Tokens interface {
 	Remove(ctx context.Context) error
 }
 
-const notRunning = "burner isn't running here: start it with 'burner run'."
+const notRunning = "burner isn't running here."
 
 func status(ctx context.Context, args []string, d Deps) error {
 	if len(args) > 0 {
@@ -44,6 +44,7 @@ func status(ctx context.Context, args []string, d Deps) error {
 	s, err := d.Service.Client.Status(ctx)
 	if errors.Is(err, api.ErrNotRunning) {
 		fmt.Fprintln(d.Stdout, notRunning)
+		printService(ctx, d.Stdout, d)
 		attempts, history, lerr := d.Service.Ledger()
 		if lerr != nil {
 			fmt.Fprintf(d.Stdout, "The ledger: %v\n", lerr)
@@ -57,12 +58,32 @@ func status(ctx context.Context, args []string, d Deps) error {
 		return err
 	}
 	w := d.Stdout
+	how := "in the foreground"
+	if s.Service != "" {
+		how = "under " + s.Service
+	}
 	if s.Starting {
-		fmt.Fprintf(w, "burner is starting here: process %d, since %s, machine %s ('burner logs' shows how far it is).\n",
-			s.PID, s.Started.Format(time.DateTime), s.Machine)
+		fmt.Fprintf(w, "burner is starting here: process %d %s, since %s, machine %s ('burner logs' shows how far it is).\n",
+			s.PID, how, s.Started.Format(time.DateTime), s.Machine)
+		if c, bad := binaryCheck(d, s); bad {
+			fmt.Fprintf(w, "Note: %s.\n", c.Detail)
+		}
 		return nil
 	}
-	fmt.Fprintf(w, "burner runs here: process %d, since %s, machine %s.\n", s.PID, s.Started.Format(time.DateTime), s.Machine)
+	fmt.Fprintf(w, "burner runs here: process %d %s, since %s, machine %s.\n", s.PID, how, s.Started.Format(time.DateTime), s.Machine)
+	if c, bad := binaryCheck(d, s); bad {
+		fmt.Fprintf(w, "Note: %s.\n", c.Detail)
+	}
+	if s.Draining {
+		fmt.Fprintln(w, "It takes no new job, and stops once the jobs under way end (burner down --wait, or burner up's restart).")
+	}
+	switch s.Token {
+	case "":
+	case "gh":
+		fmt.Fprintln(w, "GitHub token: gh's (none set with burner token set).")
+	default:
+		fmt.Fprintf(w, "GitHub token: the one set with burner token set, from the %s.\n", s.Token)
+	}
 	r := s.Runner
 	fmt.Fprintf(w, "Runner %s (%s).", r.Version, r.Image)
 	if !r.Checked.IsZero() {
@@ -169,7 +190,9 @@ func logs(ctx context.Context, args []string, d Deps) error {
 	}
 	lines, err := d.Service.Client.Logs(ctx, n)
 	if errors.Is(err, api.ErrNotRunning) {
-		fmt.Fprintln(d.Stderr, notRunning+" Its log as it was left:")
+		fmt.Fprintln(d.Stderr, notRunning)
+		printService(ctx, d.Stderr, d)
+		fmt.Fprintln(d.Stderr, "Its log as it was left:")
 		lines, err = logbook.Tail(d.Service.LogFile, n)
 		if err != nil {
 			return err
@@ -228,11 +251,18 @@ func doctor(ctx context.Context, args []string, d Deps) error {
 	}
 	checks, err := d.Service.Client.Doctor(ctx)
 	if errors.Is(err, api.ErrNotRunning) {
-		checks = append(d.Service.Doctor(ctx), api.Check{Name: "burner run", OK: true, Detail: "not running here"})
-		err = nil
+		checks = append(d.Service.Doctor(ctx), api.Check{Name: "burner run", OK: true, Detail: "not running here"},
+			serviceCheck(ctx, d, nil))
+		return printChecks(d.Stdout, checks)
 	}
 	if err != nil {
 		return err
+	}
+	// The checks are the running burner's: where it, under its service, found
+	// what it runs. What this binary sees of it comes after.
+	if s, err := d.Service.Client.Status(ctx); err == nil {
+		c, _ := binaryCheck(d, s)
+		checks = append(checks, serviceCheck(ctx, d, &s), c)
 	}
 	return printChecks(d.Stdout, checks)
 }
@@ -272,7 +302,7 @@ func tokenCmd(ctx context.Context, args []string, d Deps) error {
 	if err := d.Tokens.Set(ctx, tok); err != nil {
 		return err
 	}
-	fmt.Fprintln(d.Stdout, "Kept. burner uses it when gh isn't installed or signed in; 'burner doctor' checks that GitHub takes it.")
+	fmt.Fprintln(d.Stdout, "Kept. burner uses it from now on, before gh's; 'burner doctor' checks that GitHub takes it. A running burner uses it from its next call to GitHub.")
 	return nil
 }
 

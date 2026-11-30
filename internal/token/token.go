@@ -1,7 +1,8 @@
-// Package token is burner's GitHub token (section 2): asked from gh each time
-// it is needed when gh is installed and signed in, so no copy is kept;
-// otherwise a fine-grained token burner keeps, in the keychain on macOS and in
-// a file only the user can read on Linux.
+// Package token is burner's GitHub token (section 2): the one the user gave
+// burner, kept in the keychain on macOS and in a file only the user can read on
+// Linux; when none was given, gh's, asked each time it is needed, so no copy is
+// kept. Whoever set a token meant burner to use it, and it is usually the
+// narrower one.
 //
 // The user gives burner a token with `burner token set`, which reads it from
 // standard input, without echo on a terminal: it is on no command line and in
@@ -78,29 +79,27 @@ func (s Store) security() string {
 
 func (s Store) file() string { return filepath.Join(s.Dir, "token") }
 
-// Get returns the token and where it came from: gh if it is installed and
-// signed in, else the one burner keeps.
+// Get returns the token and where it came from: the one burner keeps, if one
+// was set; else gh's, if gh is installed and signed in. A kept token that
+// can't be used is an error, not a reason to use gh's instead.
 func (s Store) Get(ctx context.Context) (tok, from string, err error) {
+	tok, from, err = s.kept(ctx)
+	if !errors.Is(err, ErrNone) {
+		return tok, from, err
+	}
 	find := s.GH
 	if find == nil {
 		find = func() (string, error) { return tools.Find("gh") }
 	}
-	var ghErr error
-	if gh, err := find(); err == nil {
-		if tok, err := fromGH(ctx, gh); err == nil {
-			return tok, FromGH, nil
-		} else {
-			ghErr = err
-		}
+	gh, ferr := find()
+	if ferr != nil {
+		return "", "", ErrNone
 	}
-	tok, from, err = s.kept(ctx)
-	switch {
-	case err == nil:
-		return tok, from, nil
-	case errors.Is(err, ErrNone) && ghErr != nil:
-		return "", "", fmt.Errorf("%w (gh: %v)", ErrNone, ghErr)
+	tok, gerr := fromGH(ctx, gh)
+	if gerr != nil {
+		return "", "", fmt.Errorf("%w (gh: %v)", ErrNone, gerr)
 	}
-	return "", "", err
+	return tok, FromGH, nil
 }
 
 // kept is the token burner keeps, if any.

@@ -29,6 +29,8 @@ type Entry struct {
 	Running   time.Time `json:"running,omitzero"`
 	Ended     time.Time `json:"ended"`
 	Outcome   string    `json:"outcome,omitzero"`
+	Told      bool      `json:"told,omitzero"` // the outcome is the forge's word
+	Runner    string    `json:"runner,omitzero"`
 	Tries     int       `json:"cleanup_tries,omitzero"`
 }
 
@@ -37,7 +39,7 @@ func entryOf(a Attempt, now time.Time) Entry {
 		Attempt: a.ID, Forge: a.Forge, Repo: a.Repo, Queue: a.Queue, Label: a.Label,
 		Pool: a.Pool, Backend: a.Backend, Template: a.Template,
 		Began: a.Began, Listening: a.Listening, Running: a.Running, Ended: now,
-		Outcome: a.Outcome, Tries: a.Tries,
+		Outcome: a.Outcome, Told: a.Told, Runner: a.RunnerName, Tries: a.Tries,
 	}
 }
 
@@ -143,6 +145,33 @@ func (l *Ledger) appendJournal(e Entry) error {
 		return fmt.Errorf("journal: closing: %w", err)
 	}
 	return nil
+}
+
+// amendJournal gives the newest line of the named runner the forge's outcome,
+// when its outcome isn't the forge's already: the forge's word can come after
+// the attempt has left the ledger (a runner exits before GitHub says its job
+// ended). Called under the ledger's lock.
+func (l *Ledger) amendJournal(forge, repo, runner, outcome string) (bool, error) {
+	entries, _, raw, err := l.readJournal()
+	if err != nil || len(raw) == 0 {
+		return false, err
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := &entries[i]
+		if e.Forge != forge || e.Repo != repo || e.Runner != runner {
+			continue
+		}
+		if e.Told {
+			return false, nil
+		}
+		e.Outcome, e.Told = outcome, true
+		// Rewritten whole (damaged lines go): the journal is bounded.
+		if err := fsys.WriteFileAtomic(l.fs, l.path(journalName), journalBytes(entries)); err != nil {
+			return false, fmt.Errorf("journal: writing: %w", err)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func syncFile(fs fsys.FS, path string) error {

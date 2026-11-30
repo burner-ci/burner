@@ -35,6 +35,8 @@ type Deps struct {
 	Serve func(ctx context.Context) error
 	// Service is the running burner and what its commands say without one.
 	Service Service
+	// Host is the system's service manager, for up and down.
+	Host Host
 	// Tokens keeps burner's token; ReadSecret reads one, without echo.
 	Tokens     Tokens
 	ReadSecret func(prompt io.Writer) (string, error)
@@ -49,6 +51,13 @@ const usage = `burner: self-hosted CI runners that are used once.
       repository ID, as burner list shows it, without asking GitHub)
   burner list
       the repositories served here, and their environments
+  burner up
+      install burner as your service and start it (a LaunchAgent on macOS, a
+      systemd user service on Linux); again, it restarts it on a new binary or
+      config when no job is under way
+  burner down [--wait]
+      stop the service and remove it: the jobs under way end, or with --wait
+      burner takes no new job and stops once they have ended
   burner run
       serve their jobs, in the foreground, until Ctrl-C (linux only, for now)
   burner status
@@ -61,7 +70,7 @@ const usage = `burner: self-hosted CI runners that are used once.
       checks burner's sign-in, gh, Docker, its files and each repo served
   burner token set | remove
       keep a fine-grained GitHub token for burner, read from standard input
-      (used when gh isn't installed or signed in)
+      (used before gh's; gh's is used when none is set)
   burner version
 `
 
@@ -89,6 +98,10 @@ func Run(ctx context.Context, args []string, d Deps) int {
 		err = doctor(ctx, args[1:], d)
 	case "token":
 		err = tokenCmd(ctx, args[1:], d)
+	case "up":
+		err = up(ctx, args[1:], d)
+	case "down":
+		err = down(ctx, args[1:], d)
 	case "run":
 		if len(args) > 1 {
 			err = &usageError{"run takes no arguments"}
@@ -341,7 +354,7 @@ func add(ctx context.Context, args []string, d Deps) error {
 	for _, n := range notes {
 		fmt.Fprintf(d.Stdout, "Note: %s\n", n)
 	}
-	fmt.Fprintln(d.Stdout, "No job runs until burner's service is up, which this version doesn't have yet.")
+	fmt.Fprintln(d.Stdout, "Its jobs run once burner is up here: burner up installs the service; burner run serves in the foreground.")
 	return nil
 }
 

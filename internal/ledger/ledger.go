@@ -536,20 +536,32 @@ func (l *Ledger) Running(id string) (Attempt, error) {
 }
 
 // JobEnded records the forge's word that the job of the named runner ended,
-// whoever owns the attempt: the forge tells whoever listens. found is false when
-// no attempt has that runner.
+// whoever owns the attempt: the forge tells whoever listens. Its outcome
+// replaces any burner gave (a runner's exit, a reconcile's), in the ledger, or
+// in the journal when the attempt has left the ledger already. found is false
+// when no attempt has that runner.
 func (l *Ledger) JobEnded(forge, repo, runnerName, outcome string) (found bool, err error) {
+	return l.jobEnded(forge, repo, runnerName, outcome, true)
+}
+
+// JobOver records a job found over without the forge's word of it (a
+// reconcile's): the forge's word, if it comes, replaces its outcome.
+func (l *Ledger) JobOver(forge, repo, runnerName, outcome string) (found bool, err error) {
+	return l.jobEnded(forge, repo, runnerName, outcome, false)
+}
+
+func (l *Ledger) jobEnded(forge, repo, runnerName, outcome string, told bool) (found bool, err error) {
 	err = l.update(func(st *state) error {
 		for i := range st.Attempts {
 			a := &st.Attempts[i]
 			if a.Forge == forge && a.Repo == repo && a.RunnerName == runnerName && a.Runner != RunnerNone {
 				found = true
-				if a.JobEnded {
-					return nil
+				if a.JobEnded && (a.Told || !told || outcome == "") {
+					return errNothing
 				}
 				a.JobEnded, a.Updated = true, l.now().UTC()
-				if outcome != "" {
-					a.Outcome = outcome
+				if outcome != "" && !a.Told {
+					a.Outcome, a.Told = outcome, told
 				}
 				return nil
 			}
@@ -557,7 +569,15 @@ func (l *Ledger) JobEnded(forge, repo, runnerName, outcome string) (found bool, 
 		return errNothing
 	})
 	if errors.Is(err, errNothing) {
-		return false, nil
+		err = nil
+	}
+	// The journal's line too: the attempt may have left the ledger, or its
+	// line be written already with its cleanup interrupted before it left.
+	if err == nil && told && outcome != "" && runnerName != "" {
+		err = l.locked(func() error {
+			_, err := l.amendJournal(forge, repo, runnerName, outcome)
+			return err
+		})
 	}
 	return found, err
 }

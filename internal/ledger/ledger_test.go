@@ -1417,3 +1417,76 @@ func mustOne(t *testing.T, l *Ledger) Attempt {
 	}
 	return all[0]
 }
+
+// A job a reconcile found over, then GitHub's word of it: GitHub's outcome is
+// the one kept.
+func TestForgeOutcomeReplacesReconcile(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	id, err := w.lifecycle(ctx, l, 8) // the job runs
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := l.Get(id)
+	w.f.setBusy(a.RunnerID, false)
+	l.JobOver(a.Forge, a.Repo, a.RunnerName, "ended while burner wasn't listening")
+	l.JobEnded(a.Forge, a.Repo, a.RunnerName, "succeeded")
+	l.Settle(ctx, a.ID, "runner exited 0", w.settlers())
+	w.clean(l)
+	if h, _, _ := l.History(1); h[0].Outcome != "succeeded" || !h[0].Told {
+		t.Fatalf("%+v", h)
+	}
+}
+
+// The runner exits, its attempt is settled and leaves the ledger, then GitHub
+// says the job succeeded: the journal's line says so.
+func TestForgeOutcomeAfterSettled(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	id, err := w.lifecycle(ctx, l, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := l.Get(id)
+	w.f.setBusy(a.RunnerID, false) // the runner exits before GitHub's word
+	if done, err := l.Settle(ctx, a.ID, "runner exited 0", w.settlers()); err != nil {
+		t.Fatal(done, err)
+	}
+	w.clean(l)
+	if h, _, _ := l.History(1); h[0].Outcome != "runner exited 0" {
+		t.Fatalf("before: %+v", h)
+	}
+	if found, err := l.JobEnded(a.Forge, a.Repo, a.RunnerName, "succeeded"); found || err != nil {
+		t.Fatal(found, err)
+	}
+	if h, _, _ := l.History(1); h[0].Outcome != "succeeded" || h[0].Runner != a.RunnerName {
+		t.Fatalf("after: %+v", h)
+	}
+	// A second word, or a later guess, changes nothing.
+	l.JobEnded(a.Forge, a.Repo, a.RunnerName, "failed")
+	if h, _, _ := l.History(1); h[0].Outcome != "succeeded" {
+		t.Fatalf("again: %+v", h)
+	}
+}
+
+// Cleanup interrupted after the journal's line and before the attempt left
+// the ledger, then GitHub's word: the line says it.
+func TestForgeOutcomeWithLineWritten(t *testing.T) {
+	w := newWorld(t)
+	l := w.open(ownerA, nil)
+	id, err := w.lifecycle(ctx, l, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := l.Get(id)
+	a.Outcome = "runner exited 0"
+	if err := l.locked(func() error { return l.appendJournal(entryOf(a, l.now().UTC())) }); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := l.JobEnded(a.Forge, a.Repo, a.RunnerName, "failed"); !found || err != nil {
+		t.Fatal(found, err)
+	}
+	if h, _, _ := l.History(1); h[0].Outcome != "failed" || !h[0].Told {
+		t.Fatalf("%+v", h)
+	}
+}

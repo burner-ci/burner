@@ -9,3 +9,8 @@ func holder() func() []string {
 }
 
 func deathSignal(*exec.Cmd) {}
+
+// Holds is what the holder holds off, for doctor.
+func Holds() string {
+	return "idle sleep, and system sleep on power (caffeinate -i -s)"
+}

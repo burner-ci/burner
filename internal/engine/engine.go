@@ -89,6 +89,13 @@ type Config struct {
 	Linger time.Duration
 	// StopWait bounds the cleanup when the engine stops (section 6: 90 s).
 	StopWait time.Duration
+	// SettleWait bounds each cleanup while burner serves (90 s); StopWait
+	// bounds those of a stop.
+	SettleWait time.Duration
+	// StopGrace is how much longer than StopWait Run waits for its attempts'
+	// goroutines when it stops (45 s): a settle bounded by StopWait may still
+	// be writing the ledger.
+	StopGrace time.Duration
 	// Tick is how often the engine looks again without an event.
 	Tick time.Duration
 	// RecoverEvery is how often owed cleanup is tried again.
@@ -130,6 +137,8 @@ type Engine struct {
 	cancels  map[string]context.CancelFunc // ends an attempt's runner
 	lingers  map[string]time.Time          // attempts whose job GitHub said ended: when to end the runner
 	busy     map[string]bool               // background work under way, by name
+	draining bool                          // no new attempt; Run returns once none is left (Drain)
+	active   int                           // attempts and give-ups under way, by their goroutines
 	wg       sync.WaitGroup
 	wake     chan struct{}
 	events   chan event
@@ -247,6 +256,8 @@ func New(c Config) *Engine {
 	d(&c.JobTimeout, 24*time.Hour)
 	d(&c.Linger, 2*time.Minute)
 	d(&c.StopWait, 90*time.Second)
+	d(&c.StopGrace, 45*time.Second)
+	d(&c.SettleWait, 90*time.Second)
 	d(&c.Tick, 2*time.Second)
 	d(&c.RecoverEvery, 30*time.Second)
 	d(&c.Pause, 2*time.Minute)
@@ -365,7 +376,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			go func() { e.wg.Wait(); close(done) }()
 			select {
 			case <-done:
-			case <-time.After(e.c.StopWait + 45*time.Second):
+			case <-time.After(e.c.StopWait + e.c.StopGrace):
 				e.logf("stopping: cleanup still under way after %s: what isn't done stays owed in the ledger", e.c.StopWait)
 			}
 			return nil
@@ -383,7 +394,74 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 		e.giveUps(ctx)
 		e.schedule(ctx)
+		if e.idleDrained() {
+			e.logf("stopping: no job under way, as asked")
+			return nil
+		}
 	}
+}
+
+// ErrBusy is a Drain that asked for no job under way, refused: one is.
+var ErrBusy = errors.New("a job is under way")
+
+// Drain stops the engine taking new jobs (burner down --wait, burner up's
+// restart): waiting runners are given up (a job taken at that moment wins and
+// runs), jobs under way finish, and Run returns once nothing of its own is
+// left. With ifIdle, it is refused with ErrBusy, and nothing changes, while a
+// job of its own is under way.
+func (e *Engine) Drain(ifIdle bool) error {
+	if ifIdle {
+		all, err := e.c.Ledger.Attempts()
+		if err != nil {
+			return err
+		}
+		self := e.c.Ledger.Self()
+		var busy []string
+		for _, a := range all {
+			if a.Owner == self && a.Phase == ledger.PhaseRunning && !a.JobEnded && !a.Settling {
+				busy = append(busy, a.Repo+" ("+a.Handle+")")
+			}
+		}
+		if len(busy) > 0 {
+			return fmt.Errorf("%w: %s", ErrBusy, strings.Join(busy, ", "))
+		}
+	}
+	e.mu.Lock()
+	e.draining = true
+	e.mu.Unlock()
+	e.logf("taking no new job: stopping once the jobs under way end")
+	e.poke()
+	return nil
+}
+
+// Draining is whether Drain was asked.
+func (e *Engine) Draining() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.draining
+}
+
+// cleanupWait is how long one cleanup may take: StopWait once burner
+// stops, SettleWait (the longer, under launchd) while it serves.
+func (e *Engine) cleanupWait(ctx context.Context) time.Duration {
+	if ctx.Err() != nil {
+		return e.c.StopWait
+	}
+	return e.c.SettleWait
+}
+
+func (e *Engine) done() {
+	e.mu.Lock()
+	e.active--
+	e.mu.Unlock()
+}
+
+// idleDrained: draining, and nothing of its own under way. Cleanup still owed
+// stays in the ledger, for the next start.
+func (e *Engine) idleDrained() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.draining && e.active == 0
 }
 
 func (e *Engine) recover(ctx context.Context, first bool) {
@@ -777,7 +855,7 @@ func (e *Engine) reconcile(ctx context.Context, t *target) bool {
 		i := slices.IndexFunc(runners, func(r forge.RunnerInfo) bool { return strings.EqualFold(r.Name, a.RunnerName) })
 		switch {
 		case a.Phase == ledger.PhaseRunning && (i < 0 || !runners[i].Busy):
-			e.c.Ledger.JobEnded(ForgeName, t.Repo.String(), a.RunnerName, "ended while burner wasn't listening")
+			e.c.Ledger.JobOver(ForgeName, t.Repo.String(), a.RunnerName, "ended while burner wasn't listening")
 			e.logf("%s: %s's job ended while burner wasn't listening", t.Repo, a.RunnerName)
 			e.mu.Lock()
 			// Over, as a job GitHub says ended is: its counts may still have
@@ -803,7 +881,7 @@ func (e *Engine) reconcile(ctx context.Context, t *target) bool {
 // attempts supplying it, while its pool has places: the targets whose need is
 // oldest first.
 func (e *Engine) schedule(ctx context.Context) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || e.Draining() {
 		return
 	}
 	now := e.c.Now()
@@ -863,11 +941,13 @@ func (e *Engine) schedule(ctx context.Context) {
 func (e *Engine) start(ctx context.Context, t *target) {
 	e.mu.Lock()
 	t.preparing++
+	e.active++
 	e.mu.Unlock()
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		defer e.poke()
+		defer e.done()
 		a, ok := e.begin(ctx, t)
 		e.mu.Lock()
 		t.preparing--
@@ -912,6 +992,9 @@ func (e *Engine) begin(ctx context.Context, t *target) (ledger.Attempt, bool) {
 	e.tmplMu.Lock()
 	e.notReady = false
 	e.tmplMu.Unlock()
+	if e.Draining() {
+		return ledger.Attempt{}, false // burner is stopping: no place taken
+	}
 	a, err := e.c.Ledger.Begin(ledger.Spec{Forge: ForgeName, Repo: t.Repo.String(), Queue: t.Queue, Label: t.Labels[0],
 		Pool: t.Pool, Backend: e.c.Backend, Template: tmpl, HandlePrefix: t.HandlePrefix}, e.c.PoolSize(t.Pool))
 	switch {
@@ -933,9 +1016,9 @@ func (e *Engine) pauseFor(t *target, d time.Duration) {
 	e.mu.Unlock()
 }
 
-// settle ends an attempt, bounded: on a stop, by StopWait.
+// settle ends an attempt, bounded: by SettleWait, or on a stop by StopWait.
 func (e *Engine) settle(ctx context.Context, id, outcome string) {
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.c.StopWait)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cleanupWait(ctx))
 	defer cancel()
 	done, err := e.c.Ledger.Settle(sctx, id, outcome, e.c.Settlers)
 	switch {
@@ -1158,8 +1241,11 @@ func (e *Engine) giveUps(ctx context.Context) {
 		if known {
 			excess = supply + ending - assigned // nothing is given up on counts GitHub isn't giving now
 		}
+		draining := e.Draining()
 		for _, a := range waiting {
 			switch {
+			case draining:
+				e.giveUp(ctx, t, a, "burner is stopping")
 			case now.Sub(a.Listening) >= e.c.NoJob:
 				e.giveUp(ctx, t, a, "no job came")
 			case excess > 0 && now.Sub(a.Listening) >= e.c.Excess:
@@ -1177,12 +1263,14 @@ func (e *Engine) giveUp(ctx context.Context, t *target, a ledger.Attempt, why st
 		return // under way, or failed and not due again
 	}
 	e.giving[a.ID] = time.Time{}
+	e.active++
 	e.mu.Unlock()
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		defer e.poke()
-		gctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.c.StopWait)
+		defer e.done()
+		gctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cleanupWait(ctx))
 		defer cancel()
 		took, done, err := e.c.Ledger.GiveUp(gctx, a.ID, "given up: "+why, e.c.Settlers)
 		e.mu.Lock()
