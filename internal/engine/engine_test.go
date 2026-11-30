@@ -296,11 +296,18 @@ func TestOneJob(t *testing.T) {
 	if _, made, _ := r.env.counts(); made != 1 {
 		t.Fatalf("%d instances made", made)
 	}
-	h, _, _ := r.l.History(10)
-	// The outcome is whichever word of the end came first: GitHub's, the
-	// runner's exit, or a reconcile's.
-	if len(h) != 1 || (h[0].Outcome != "succeeded" && h[0].Outcome != "runner exited 0" &&
-		h[0].Outcome != "ended while burner wasn't listening") {
+	// GitHub's word, whatever came first (the runner's exit, a reconcile),
+	// and however late it comes.
+	var h []ledger.Entry
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h, _, _ = r.l.History(10)
+		if len(h) == 1 && h[0].Told || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(h) != 1 || h[0].Outcome != "succeeded" || !h[0].Told {
 		t.Fatalf("journal: %+v", h)
 	}
 }
@@ -1255,4 +1262,71 @@ func TestReconciledEndNotRemade(t *testing.T) {
 	if c := tg.endingCount(time.Now()); c != 1 {
 		t.Fatalf("the job found over isn't counted: %d", c)
 	}
+}
+
+// burner down --wait: a waiting runner is given up, the job under way
+// finishes, no new job is taken, and Run returns.
+func TestDrain(t *testing.T) {
+	r := newRig(t, 2)
+	r.start()
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("the ledger has the job running", func() bool {
+		all, _ := r.l.Attempts()
+		return len(all) == 1 && all[0].Phase == ledger.PhaseRunning
+	})
+	if err := r.en.Drain(true); !errors.Is(err, ErrBusy) {
+		t.Fatalf("idle-only drain with a job under way: %v", err)
+	}
+	if r.en.Draining() {
+		t.Fatal("a refused drain drains")
+	}
+	if err := r.en.Drain(false); err != nil {
+		t.Fatal(err)
+	}
+	r.f.AddJob(repo, "burner-linux") // comes while draining: not taken
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-r.done:
+		t.Fatal("returned with a job under way")
+	default:
+	}
+	r.f.Finish(j.ID, "succeeded")
+	select {
+	case <-r.done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Run didn't return\n%s", r.log.String())
+	}
+	r.cancel = nil
+	if _, made, _ := r.env.counts(); made != 1 {
+		t.Fatalf("%d instances made", made)
+	}
+	if r.job(1).State != forgetest.Waiting {
+		t.Fatalf("the second job: %v", r.job(1).State)
+	}
+}
+
+// A drain with only a runner waiting gives it up and returns.
+func TestDrainWaiting(t *testing.T) {
+	r := newRig(t, 1)
+	r.cfg.NoJob = time.Hour
+	r.env.aloof = true // a runner that waits and takes no job
+	r.start()
+	r.f.AddJob(repo, "burner-linux")
+	r.until("waits", func() bool { return strings.Contains(r.log.String(), "waits for a job") })
+	if err := r.en.Drain(true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Run didn't return\n%s", r.log.String())
+	}
+	r.cancel = nil
+	if !strings.Contains(r.log.String(), "burner is stopping") {
+		t.Fatal(r.log.String())
+	}
+	r.until("nothing left", func() bool {
+		live, _, _ := r.env.counts()
+		return live == 0 && r.ledgerEmpty() && r.noRunners()
+	})
 }

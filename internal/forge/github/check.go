@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/burner-ci/burner/internal/config"
@@ -29,18 +30,28 @@ type Client struct {
 	Token func(ctx context.Context) (string, error)
 }
 
-// DefaultToken is burner's token (section 2): gh's when gh is installed and
-// signed in, else the one burner keeps.
+// DefaultToken is burner's token (section 2): the one set with burner token
+// set, else gh's.
 func DefaultToken(ctx context.Context) (string, error) {
 	dir, err := config.DefaultDir()
 	if err != nil {
 		return "", err
 	}
-	tok, _, err := token.Default(dir).Get(ctx)
+	tok, from, err := token.Default(dir).Get(ctx)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrNoToken, err)
 	}
+	tokenFrom.Store(from)
 	return tok, nil
+}
+
+var tokenFrom atomic.Value
+
+// TokenFrom is where the token burner used last came from (token.FromGH,
+// FromKeychain, FromFile), or "" before any.
+func TokenFrom() string {
+	s, _ := tokenFrom.Load().(string)
+	return s
 }
 
 // ErrNoToken is burner's token not to be had at all: none kept and gh not

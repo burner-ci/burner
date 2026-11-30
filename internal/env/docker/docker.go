@@ -104,6 +104,10 @@ type Options struct {
 	HostAddrs func() ([]net.IP, error)
 	// ReadyTimeout bounds the wait for the holder's rule.
 	ReadyTimeout time.Duration
+	// StopGrace is how long a stopped command's processes have to end after
+	// SIGINT before they are killed (10 s): the runner ends its job then, and
+	// tells GitHub.
+	StopGrace time.Duration
 	// Docker runs the docker CLI; nil is the real one.
 	Docker Runner
 
@@ -527,7 +531,33 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 
 // No TERM trap: PID 1 without a handler ignores the signals sent to it from
 // inside, so the job can't stop it; burner removes an instance with SIGKILL.
-const pid1 = `while :; do sleep 2147483647 & wait $!; done`
+//
+// A SIGTERM to it (Docker stopping the container: docker stop, a daemon
+// shutting down with the machine) is passed on as SIGINT to every other
+// process, the runner's among them, which ends its job and tells GitHub (its
+// own sleep, which ignores SIGINT as a background job, gets SIGTERM); it
+// waits for them 9 seconds at most, within Docker's 10, then ends. Docker
+// stops the containers as the machine shuts down, when burner can no longer
+// ask it to run anything (seen on Ubuntu 26.04, 2026-11-30: the daemon is
+// stopped in the same tenth of a second as the user's services).
+const pid1 = `trap 'kill -TERM $! 2>/dev/null
+kill -INT -1 2>/dev/null
+i=0
+while [ "$i" -lt 45 ]; do
+	n=0
+	for p in /proc/[0-9]*; do
+		st=
+		while read -r k v rest; do
+			if [ "$k" = State: ]; then st=$v; break; fi
+		done < "$p/status" 2>/dev/null
+		[ -n "$st" ] && [ "$st" != Z ] && n=$((n+1))
+	done
+	[ "$n" -le 1 ] && exit 0
+	sleep 0.2
+	i=$((i+1))
+done
+exit 0' TERM
+while :; do sleep 2147483647 & wait $!; done`
 
 // waitRule waits until the holder says its rule is in place, and checks it.
 func (d *Docker) waitRule(ctx context.Context, holder string, host []string) error {
@@ -665,7 +695,16 @@ func (d *Docker) Exec(ctx context.Context, handle string, c env.Command, out io.
 	after, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if ctx.Err() != nil {
-		// Stopping docker exec doesn't stop the command: kill what runs.
+		// Stopping docker exec doesn't stop the command. The container is
+		// stopped: its PID 1 passes the SIGTERM on as SIGINT, and the runner
+		// ends its job and tells GitHub; a runner killed at once can't, and
+		// GitHub fails its job only when it misses the runner, ten minutes
+		// later, holding its registration until then (seen on 2026-11-30).
+		// What still runs after StopGrace Docker kills.
+		d.askToStop(after, o.id)
+		if st, _ := d.run(after, "container", "inspect", "--format", "{{.State.Status}}", o.id); st != "running" {
+			return -1, ctx.Err()
+		}
 		if _, err := d.run(after, "exec", "--user", "0", o.id, "sh", "-c", "kill -KILL -1 2>/dev/null; true"); err != nil {
 			return -1, errors.Join(ctx.Err(), fmt.Errorf("stopping the command: %w", err))
 		}
@@ -680,6 +719,20 @@ func (d *Docker) Exec(ctx context.Context, handle string, c env.Command, out io.
 		return -1, fmt.Errorf("%w: docker exec: %v: %s", env.ErrNoExitCode, runErr, printable(strings.TrimSpace(errTail.String())))
 	}
 	return n, nil
+}
+
+// askToStop stops the container (docker stop): its PID 1 passes the SIGTERM
+// on to the job's processes as SIGINT, and Docker kills what still runs after
+// StopGrace. A container that isn't running, or doesn't answer, is left to
+// what comes next.
+func (d *Docker) askToStop(ctx context.Context, id string) {
+	grace := d.o.StopGrace
+	if grace <= 0 {
+		grace = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, grace+10*time.Second)
+	defer cancel()
+	d.run(ctx, "stop", "--time", strconv.Itoa(int(grace/time.Second)), id)
 }
 
 // Destroy removes the job's container, the holder and the network, each found
@@ -707,6 +760,11 @@ func (d *Docker) Destroy(ctx context.Context, handle, instanceID string) error {
 			continue
 		}
 		if p.kind == "container" {
+			if p.name == handle {
+				// A runner still running (its burner was killed) is asked
+				// to stop first, so it tells GitHub its job ended.
+				d.askToStop(ctx, o.id)
+			}
 			_, err = d.run(ctx, "rm", "--force", "--volumes", o.id)
 		} else {
 			_, err = d.run(ctx, "network", "rm", o.id)

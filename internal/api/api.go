@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,6 +40,13 @@ type Status struct {
 	PID       int                  `json:"pid"`
 	Started   time.Time            `json:"started"`
 	Machine   string               `json:"machine"`
+	Version   string               `json:"version,omitempty"`    // the running binary's version
+	Binary    string               `json:"binary,omitempty"`     // the running binary's path
+	BinarySum string               `json:"binary_sum,omitempty"` // its SHA-256, at start
+	ConfigSum string               `json:"config_sum,omitempty"` // config.toml and repos.toml's, as read at start
+	Service   string               `json:"service,omitempty"`    // "launchd", "systemd", or "" in the foreground
+	Token     string               `json:"token,omitempty"`      // where the token used last came from: never the token
+	Draining  bool                 `json:"draining,omitempty"`   // taking no new job: it stops once those under way end
 	Runner    Runner               `json:"runner"`
 	Awake     bool                 `json:"awake"`
 	Targets   []engine.TargetState `json:"targets"`
@@ -90,7 +98,17 @@ type Service interface {
 	Envs() []Env
 	EnvCheck(ctx context.Context) []Check
 	Doctor(ctx context.Context) []Check
+	// Stop: StopWait takes no new job and stops once those under way end;
+	// StopIdle does the same, only when no job is under way (else an error
+	// wrapping engine.ErrBusy, and nothing changes).
+	Stop(mode string) error
 }
+
+// Stop modes.
+const (
+	StopWait = "wait"
+	StopIdle = "idle"
+)
 
 type answer struct {
 	Format int `json:"format"`
@@ -171,6 +189,24 @@ func Serve(ctx context.Context, ln net.Listener, s Service) error {
 	mux.HandleFunc("GET /v1/env", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Envs()) })
 	mux.HandleFunc("POST /v1/env/check", func(w http.ResponseWriter, r *http.Request) { reply(w, s.EnvCheck(r.Context())) })
 	mux.HandleFunc("POST /v1/doctor", func(w http.ResponseWriter, r *http.Request) { reply(w, s.Doctor(r.Context())) })
+	mux.HandleFunc("POST /v1/stop", func(w http.ResponseWriter, r *http.Request) {
+		mode := r.URL.Query().Get("mode")
+		if mode != StopWait && mode != StopIdle {
+			w.Header().Set("Burner-Format", strconv.Itoa(Format))
+			http.Error(w, "mode is wait or idle", http.StatusBadRequest)
+			return
+		}
+		if err := s.Stop(mode); err != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(err, engine.ErrBusy) {
+				code = http.StatusConflict
+			}
+			w.Header().Set("Burner-Format", strconv.Itoa(Format))
+			http.Error(w, err.Error(), code)
+			return
+		}
+		reply(w, true)
+	})
 	mux.HandleFunc("GET /v1/logs", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		if r.URL.Query().Get("follow") == "" {
@@ -269,6 +305,35 @@ func checkFormat(resp *http.Response) error {
 		return fmt.Errorf("the burner running here is newer (its API is format %d, this one's %d): use the same binary", f, Format)
 	}
 	return nil
+}
+
+// ErrBusy is a stop refused: a job is under way (the burner's words follow).
+var ErrBusy = errors.New("a job is under way")
+
+// Stop asks the running burner to stop (StopWait or StopIdle); it returns
+// once asked, not once stopped.
+func (c *Client) Stop(ctx context.Context, mode string) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://burner/v1/stop?mode="+mode, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return dialErr(err)
+	}
+	defer resp.Body.Close()
+	if err := checkFormat(resp); err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	msg := strings.TrimSpace(string(b))
+	if resp.StatusCode == http.StatusConflict {
+		return fmt.Errorf("%w: %s", ErrBusy, strings.TrimPrefix(msg, ErrBusy.Error()+": "))
+	}
+	return fmt.Errorf("burner answered %s: %s", resp.Status, msg)
 }
 
 func (c *Client) Status(ctx context.Context) (Status, error) {

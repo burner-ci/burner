@@ -192,6 +192,23 @@ func (f *Forge) DeleteQueue(ctx context.Context, r forge.Repo, id int) error {
 	return err
 }
 
+// RemoveQueue deletes the repository's scale set of that name, if there is
+// one, and the runners still registered on it (burner down).
+func (f *Forge) RemoveQueue(ctx context.Context, r forge.Repo, name string) (found bool, err error) {
+	sc, err := f.scaleset(ctx, r)
+	if err != nil {
+		return false, err
+	}
+	ss, err := sc.GetRunnerScaleSet(ctx, 1, name)
+	if err != nil {
+		return false, fmt.Errorf("%s: looking for scale set %s: %w", r, name, err)
+	}
+	if ss == nil {
+		return false, nil
+	}
+	return true, f.DeleteQueue(ctx, r, ss.ID)
+}
+
 // NewRunner asks GitHub for a one-job runner on a scale set.
 func (f *Forge) NewRunner(ctx context.Context, r forge.Repo, queueID int, name string) (forge.OneJobRunner, error) {
 	sc, err := f.scaleset(ctx, r)

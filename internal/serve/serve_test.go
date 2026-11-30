@@ -11,8 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/burner-ci/burner/internal/api"
 	"github.com/burner-ci/burner/internal/config"
 	"github.com/burner-ci/burner/internal/forge/github"
+	"github.com/burner-ci/burner/internal/logbook"
 )
 
 // A second run while one is going is refused; once the first ends, the next
@@ -123,3 +125,21 @@ type fakeInstances struct{}
 
 func (fakeInstances) Find(context.Context, string) (bool, error)    { return false, nil }
 func (fakeInstances) Destroy(context.Context, string, string) error { return nil }
+
+// A stop asked while burner starts: the engine isn't handed the API, and the
+// stop is a stop as asked (burner ends with exit 0).
+func TestStopWhileStarting(t *testing.T) {
+	book, _ := logbook.Open("", logbook.Options{})
+	cancelled := false
+	f := &frontDesk{book: book, cancel: func() { cancelled = true }}
+	if err := f.Stop(api.StopWait); err != nil || !cancelled || !f.stopAsked() {
+		t.Fatal(err, cancelled)
+	}
+	if f.serving(&service{}) {
+		t.Fatal("served after a stop")
+	}
+	g := &frontDesk{book: book, cancel: func() { t.Fatal("cancelled a burner that serves") }}
+	if !g.serving(&service{}) || g.stopAsked() {
+		t.Fatal("not served")
+	}
+}

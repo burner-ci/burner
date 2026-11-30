@@ -39,6 +39,8 @@ type fakeDocker struct {
 	stderr    string              // what the command writes on stderr
 	state     string              // the job container's state; empty is running
 	killed    bool                // a kill -KILL -1 ran in the job's container
+	asked     bool                // docker stop ran first: PID 1 passes it on as SIGINT
+	stopStops bool                // docker stop leaves the container exited, as PID 1's trap does
 	holderTag string              // what the holder's tag points to; empty is burner's holder
 	before    func(args []string) // called first, for each command
 	noFile    bool                // docker exec succeeds, and the wrapper's file isn't there
@@ -171,7 +173,18 @@ func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader,
 				fmt.Fprintln(stdout, "1")
 			}
 		}
+	case args[0] == "stop":
+		if args[1] != "--time" {
+			f.t.Errorf("docker stop without a grace: %v", args)
+		}
+		f.asked = true
+		if f.stopStops {
+			f.state = "exited"
+		}
 	case args[0] == "exec" && slices.Contains(args, "kill -KILL -1 2>/dev/null; true"):
+		if !f.asked {
+			f.t.Errorf("killed before it was asked to stop")
+		}
 		if args[1] != "--user" || args[2] != "0" {
 			f.t.Errorf("the kill doesn't run as root, and can't reach the job's processes: %v", args)
 		}
@@ -585,6 +598,28 @@ func TestCancelledExecKills(t *testing.T) {
 	if !f.killed {
 		t.Fatal("the command was left running")
 	}
+	if !f.asked {
+		t.Fatal("killed without being asked to stop first: the runner can't tell GitHub its job ended")
+	}
+}
+
+func TestCancelledExecStopsFirst(t *testing.T) {
+	h := "burner-linux-abcdefghij"
+	f := newFake(t)
+	f.stopStops = true // PID 1 passes the stop on, and the container ends
+	f.put("container", h, strings.Repeat("a", 64), h)
+	f.execBlock = true
+	d := New(Options{HostAddrs: noAddrs, Docker: f})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.Exec(ctx, h, env.Command{Args: []string{"sleep", "300"}}, io.Discard); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.asked || f.killed {
+		t.Fatalf("asked %v, killed %v: a container that stopped needs no kill", f.asked, f.killed)
+	}
 }
 
 func TestBadHandles(t *testing.T) {
@@ -796,5 +831,40 @@ func TestHostAddressesAskedEachCreate(t *testing.T) {
 	}
 	if _, ok := f.objects["container/burner-linux-bbbbbbbbbb"]; ok {
 		t.Fatal("left")
+	}
+}
+
+// Destroy asks the job's container to stop before removing it (a runner whose
+// burner was killed tells GitHub its job ended), and only that container: not
+// someone else's of our name.
+func TestDestroyAsksFirst(t *testing.T) {
+	f := newFake(t)
+	d := New(Options{HostAddrs: noAddrs, Docker: f})
+	h := "burner-linux-abcdefghij"
+	id := func(c byte) string { return strings.Repeat(string(c), 64) }
+	f.put("container", h, id('a'), h)
+	f.put("container", h+"-holder", id('b'), h)
+	f.put("network", h, id('c'), h)
+	if err := d.Destroy(context.Background(), h, id('a')); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for _, c := range f.calls {
+		switch {
+		case c[0] == "stop":
+			order = append(order, "stop "+c[len(c)-1])
+		case c[0] == "rm":
+			order = append(order, "rm "+c[len(c)-1])
+		}
+	}
+	if strings.Join(order, ",") != "stop "+id('a')+",rm "+id('a')+",rm "+id('b') {
+		t.Fatal(order)
+	}
+	g := newFake(t)
+	d = New(Options{HostAddrs: noAddrs, Docker: g})
+	g.put("container", h, id('d'), "") // not ours
+	d.Destroy(context.Background(), h, "")
+	if g.asked {
+		t.Fatal("asked someone else's container to stop")
 	}
 }

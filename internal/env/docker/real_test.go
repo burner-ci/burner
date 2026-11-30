@@ -417,7 +417,9 @@ func TestExecOutcomes(t *testing.T) {
 	}
 }
 
-// A cancelled Exec leaves nothing it started running, and the instance runs on.
+// A cancelled Exec leaves nothing it started running: the instance is
+// stopped, its PID 1 asking the command to stop first (an instance runs one
+// job, and is destroyed after it).
 func TestCancelledExecStopsTheCommand(t *testing.T) {
 	d := alpine()
 	img := holderImageID(t, d)
@@ -432,12 +434,8 @@ func TestCancelledExecStopsTheCommand(t *testing.T) {
 	if time.Since(start) > 20*time.Second {
 		t.Fatalf("took %s", time.Since(start))
 	}
-	code, ps := run(t, d, h, "", "ps -o args")
-	if code != 0 || strings.Contains(ps, "sleep 30") {
-		t.Fatalf("still running after the cancel:\n%s", ps)
-	}
-	if state, _ := sh(t, "container", "inspect", "--format", "{{.State.Status}}", h); state != "running" {
-		t.Fatalf("the instance is %s", state)
+	if state, _ := sh(t, "container", "inspect", "--format", "{{.State.Status}}", h); state == "running" {
+		t.Fatal("the instance still runs after the cancel")
 	}
 }
 
@@ -540,8 +538,8 @@ func TestEndlessExitFile(t *testing.T) {
 }
 
 // On the runner image, as its runner user, with its own sh as PID 1: exit
-// codes, stderr, a cancel that stops everything (root-owned processes too, run
-// with sudo), and orphans reaped.
+// codes, stderr, a cancel that stops the instance (root-owned processes too,
+// run with sudo) after passing it on as SIGINT, and orphans reaped.
 func TestRunnerImageExec(t *testing.T) {
 	d := New(Options{})
 	if err := d.Ready(ctx, RunnerImage); err != nil {
@@ -558,25 +556,35 @@ func TestRunnerImageExec(t *testing.T) {
 	if code, out := run(t, d, h, "", "id -un"); code != 0 || out != "runner" {
 		t.Fatalf("runs as %q", out)
 	}
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	_, err := d.Exec(cctx, h, env.Command{Args: []string{"bash", "-c", "sudo -n sleep 301 & sleep 302"}}, io.Discard)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	if code, ps := run(t, d, h, "", "ps -eo args"); code != 0 || strings.Contains(ps, "sleep 30") {
-		t.Fatalf("still running after the cancel:\n%s", ps)
-	}
-	if _, err := sh(t, "exec", "--user", "runner", h, "sh", "-c", "kill -TERM 1"); err != nil {
-		t.Log("kill -TERM 1:", err)
-	}
-	time.Sleep(time.Second)
-	if state, _ := sh(t, "container", "inspect", "--format", "{{.State.Status}}", h); state != "running" {
-		t.Fatalf("the job stopped PID 1: %s", state)
-	}
 	run(t, d, h, "", "for i in 1 2 3; do (sleep 0.2 &); done")
 	time.Sleep(2 * time.Second)
 	if _, stat := run(t, d, h, "", "ps -eo stat"); strings.Contains(stat, "Z") {
 		t.Fatalf("a zombie:\n%s", stat)
 	}
+	// A cancel: the command is asked to stop (SIGINT, through PID 1), and
+	// what doesn't stop is killed with the instance.
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := d.Exec(cctx, h, env.Command{Args: []string{"bash", "-c",
+		`sudo -n sleep 301 & trap 'echo asked > /tmp/asked; exit 0' INT; sleep 302 & wait`}}, io.Discard)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if state, _ := sh(t, "container", "inspect", "--format", "{{.State.Status}}", h); state == "running" {
+		t.Fatalf("still running after the cancel")
+	}
+	if asked, _ := sh(t, "cp", h+":/tmp/asked", "-"); !strings.Contains(asked, "asked") {
+		t.Fatalf("the command wasn't asked to stop before it was killed")
+	}
+	t.Logf("a cancel with a root process that doesn't stop: %s", time.Since(start).Round(time.Second))
+	// A job that sends PID 1 a SIGTERM ends its own instance: as if it had
+	// ended, nothing of another job's or burner's.
+	h2 := instance(t, d, RunnerImage)
+	if _, err := sh(t, "exec", "--user", "runner", h2, "sh", "-c", "kill -TERM 1"); err != nil {
+		t.Log("kill -TERM 1:", err)
+	}
+	time.Sleep(2 * time.Second)
+	state, _ := sh(t, "container", "inspect", "--format", "{{.State.Status}}", h2)
+	t.Logf("after the job's kill -TERM 1: %s", state)
 }

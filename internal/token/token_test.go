@@ -153,14 +153,29 @@ func TestKeptFileNeverReadable(t *testing.T) {
 	}
 }
 
-// gh's token comes first, when gh has one, though another is kept.
-func TestGHFirst(t *testing.T) {
+// The token set comes first, though gh has one; gh's when none is set.
+func TestKeptFirst(t *testing.T) {
 	gh, _ := fakeGH(t, `echo gho_fromgh0123456789abcdefghijklmnop`)
 	s := Store{GOOS: "linux", Dir: t.TempDir(), GH: gh}
+	if got, from, _ := s.Get(context.Background()); got != "gho_fromgh0123456789abcdefghijklmnop" || from != FromGH {
+		t.Fatalf("none set: %q from %q", got, from)
+	}
 	if err := s.Set(context.Background(), tok); err != nil {
 		t.Fatal(err)
 	}
-	if got, from, _ := s.Get(context.Background()); got != "gho_fromgh0123456789abcdefghijklmnop" || from != FromGH {
+	if got, from, _ := s.Get(context.Background()); got != tok || from != FromFile {
+		t.Fatalf("set: %q from %q", got, from)
+	}
+}
+
+// A kept token that can't be used is an error: gh's isn't used instead.
+func TestKeptUnusableNoFallback(t *testing.T) {
+	gh, _ := fakeGH(t, `echo gho_fromgh0123456789abcdefghijklmnop`)
+	dir := t.TempDir()
+	s := Store{GOOS: "linux", Dir: dir, GH: gh}
+	s.Set(context.Background(), tok)
+	os.Chmod(filepath.Join(dir, "token"), 0o644)
+	if got, from, err := s.Get(context.Background()); err == nil || got != "" {
 		t.Fatalf("%q from %q", got, from)
 	}
 }

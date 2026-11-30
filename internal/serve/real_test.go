@@ -335,7 +335,15 @@ func TestHelperServe(t *testing.T) {
 	defer stop()
 	label := os.Getenv("BURNER_LABEL")
 	queues := strings.Split(os.Getenv("BURNER_QUEUES"), ",")
-	err := Run(ctx, Options{ConfigDir: os.Getenv("BURNER_CONFIG"), StateDir: os.Getenv("BURNER_STATE"), Out: os.Stdout,
+	var f *github.Forge
+	if path := os.Getenv("BURNER_RECORD"); path != "" {
+		// Each request to GitHub, and the permissions GitHub says it takes.
+		rec := &recorder{base: http.DefaultTransport, path: path}
+		f = github.NewForge()
+		f.Transport = rec
+		f.API.HTTP.Transport = rec
+	}
+	err := Run(ctx, Options{ConfigDir: os.Getenv("BURNER_CONFIG"), StateDir: os.Getenv("BURNER_STATE"), Out: os.Stdout, Forge: f,
 		Targets: func(machine string, d []engine.Target) []engine.Target {
 			arch := map[string]string{"arm64": "ARM64", "amd64": "X64"}[runtime.GOARCH]
 			if len(queues) == 1 && queues[0] == "" {
@@ -1012,4 +1020,60 @@ func TestRealAttention(t *testing.T) {
 		t.Fatalf("%+v %v", st.Attention, err)
 	}
 	t.Logf("status: %s: %s; remedy: %s", st.Attention[0].Key, st.Attention[0].Cause, st.Attention[0].Remedy)
+}
+
+// recorder writes, for each request, its method, host, path (IDs left out),
+// status, and the permissions GitHub says the request takes: nothing else of
+// the request or the answer, so never the token.
+type recorder struct {
+	base http.RoundTripper
+	path string
+	mu   sync.Mutex
+}
+
+var idsRE = regexp.MustCompile(`/[0-9a-fA-F-]{8,}|/\d+`)
+
+func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := r.base.RoundTrip(req)
+	status, perms := "error", ""
+	if err == nil {
+		status, perms = strconv.Itoa(resp.StatusCode), resp.Header.Get("X-Accepted-GitHub-Permissions")
+	}
+	line := fmt.Sprintf("%s %s%s %s [%s]\n", req.Method, req.URL.Host, idsRE.ReplaceAllString(req.URL.Path, "/{id}"), status, perms)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if fh, ferr := os.OpenFile(r.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); ferr == nil {
+		fh.WriteString(line)
+		fh.Close()
+	}
+	return resp, err
+}
+
+// The token's permissions: one job, queued to green, with each request to
+// GitHub recorded with the permissions GitHub says it takes.
+func TestRealPermissions(t *testing.T) {
+	s := newSetup(t, 1)
+	rec := filepath.Join(t.TempDir(), "requests")
+	p := s.start(t, "perm", nil, "BURNER_RECORD="+rec)
+	p.wait(t, "serving", 2*time.Minute, func(l string) bool { return strings.Contains(l, "serving scale set") })
+	defer s.deleteScaleSets(t, p.log())
+	id := s.dispatch(t, "jobs.yml", s.label, map[string]string{"n": "[1]", "sleep": "5"})
+	if c := s.waitRun(t, id, 6*time.Minute); c != "success" {
+		t.Fatalf("the run: %s\n%s", c, p.log())
+	}
+	s.clean(t, 2*time.Minute, p)
+	p.cmd.Process.Signal(syscall.SIGINT)
+	<-p.done
+	b, _ := os.ReadFile(rec)
+	seen := map[string]int{}
+	var order []string
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if seen[l] == 0 {
+			order = append(order, l)
+		}
+		seen[l]++
+	}
+	for _, l := range order {
+		t.Logf("%3d× %s", seen[l], l)
+	}
 }
