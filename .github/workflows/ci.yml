@@ -36,6 +36,20 @@ jobs:
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go test -race -count=1 ${{ matrix.short }} ./...
       # The Docker environment against the real Docker, with throwaway
-      # instances: on Linux, where GitHub's runners have Docker.
+      # instances: on Linux, where GitHub's runners have Docker. The runner's
+      # interfaces carry no public address, so one is given to it on a dummy
+      # interface, local to this machine, for the host-address case of the
+      # network test. Every reserved range is in the rule's list, so any
+      # address that tests this is someone's: a /32 on a dummy link announces
+      # nothing and sends nothing, on a machine thrown away after the job; the
+      # runner merely can't reach the real 192.88.98.77 meanwhile. The test
+      # fails if burner doesn't refuse it.
       - if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo ip link add burnertest0 type dummy
+          sudo ip addr add 192.88.98.77/32 dev burnertest0
+          sudo ip link set burnertest0 up
+      - if: matrix.os == 'ubuntu-latest'
+        env:
+          BURNER_TEST_HOST_ADDR: 192.88.98.77
         run: go test -tags docker -count=1 -v ./internal/env/docker

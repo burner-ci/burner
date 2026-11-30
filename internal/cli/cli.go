@@ -31,6 +31,8 @@ type Deps struct {
 	GOOS, GOARCH   string
 	Stdout, Stderr io.Writer
 	Version        string
+	// Serve is burner run: the engine in the foreground until ctx ends.
+	Serve func(ctx context.Context) error
 }
 
 const usage = `burner: self-hosted CI runners that are used once.
@@ -42,6 +44,8 @@ const usage = `burner: self-hosted CI runners that are used once.
       repository ID, as burner list shows it, without asking GitHub)
   burner list
       the repositories served here, and their environments
+  burner run
+      serve their jobs, in the foreground, until Ctrl-C (linux only, for now)
   burner version
 `
 
@@ -59,6 +63,14 @@ func Run(ctx context.Context, args []string, d Deps) int {
 		err = remove(ctx, args[1:], d)
 	case "list":
 		err = list(args[1:], d)
+	case "run":
+		if len(args) > 1 {
+			err = &usageError{"run takes no arguments"}
+		} else if d.Serve == nil {
+			err = errors.New("run isn't available in this build")
+		} else {
+			err = d.Serve(ctx)
+		}
 	case "version":
 		fmt.Fprintln(d.Stdout, "burner", d.Version)
 	case "help", "-h", "--help":

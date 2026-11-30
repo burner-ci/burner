@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os/exec"
 	"slices"
 	"strings"
@@ -237,7 +238,7 @@ func (f *fakeDocker) ran(prefix ...string) [][]string {
 const img = "ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300"
 
 func TestTemplatesByDigestOnly(t *testing.T) {
-	d := New(Options{Docker: newFake(t)})
+	d := New(Options{HostAddrs: noAddrs, Docker: newFake(t)})
 	for _, bad := range []string{"ghcr.io/actions/actions-runner:2.338.2", "alpine", "sha256:abc"} {
 		if _, err := d.Create(context.Background(), bad, "burner-x-1"); err == nil {
 			t.Errorf("%q accepted", bad)
@@ -261,7 +262,7 @@ func TestBlockedIsSection10(t *testing.T) {
 
 func TestCreateAndDestroy(t *testing.T) {
 	f := newFake(t)
-	d := New(Options{Docker: f})
+	d := New(Options{HostAddrs: noAddrs, Docker: f})
 	h := "burner-linux-abcdefghij"
 	id, err := d.Create(context.Background(), img, h)
 	if err != nil {
@@ -329,7 +330,7 @@ func TestOnlyNoSuchIsGone(t *testing.T) {
 		f := newFake(t)
 		f.put("container", h, strings.Repeat("a", 64), h)
 		f.failRun, f.failWith = "container inspect", msg
-		d := New(Options{Docker: f})
+		d := New(Options{HostAddrs: noAddrs, Docker: f})
 		if found, err := d.Find(context.Background(), h); err == nil {
 			t.Errorf("%q: find says %v with no error", msg, found)
 		}
@@ -354,7 +355,7 @@ func TestOnlyNoSuchIsGone(t *testing.T) {
 
 func TestDestroyLeavesOthersAlone(t *testing.T) {
 	f := newFake(t)
-	d := New(Options{Docker: f})
+	d := New(Options{HostAddrs: noAddrs, Docker: f})
 	h := "burner-linux-abcdefghij"
 	other := func(c byte) string { return strings.Repeat(string(c), 64) }
 	f.put("container", h, other('a'), "")                     // someone else's, with our name
@@ -379,7 +380,7 @@ func TestDestroyLeavesOthersAlone(t *testing.T) {
 	// A job container with our label but another ID than the ledger's.
 	f2 := newFake(t)
 	f2.put("container", h, other('d'), h)
-	if err := New(Options{Docker: f2}).Destroy(context.Background(), h, other('e')); err == nil {
+	if err := New(Options{HostAddrs: noAddrs, Docker: f2}).Destroy(context.Background(), h, other('e')); err == nil {
 		t.Fatal("destroyed a container whose ID isn't the instance's")
 	}
 	if _, ok := f2.objects["container/"+h]; !ok {
@@ -388,7 +389,7 @@ func TestDestroyLeavesOthersAlone(t *testing.T) {
 	// Start and Exec refuse someone else's container under our name.
 	f3 := newFake(t)
 	f3.put("container", h, other('f'), "")
-	d3 := New(Options{Docker: f3})
+	d3 := New(Options{HostAddrs: noAddrs, Docker: f3})
 	if err := d3.Start(context.Background(), h); err == nil {
 		t.Error("started someone else's container")
 	}
@@ -404,13 +405,27 @@ func TestCreateFailureLeavesNothing(t *testing.T) {
 	for _, fail := range []string{"network create", "run", "create"} {
 		f := newFake(t)
 		f.failRun = fail
-		d := New(Options{Docker: f})
+		d := New(Options{HostAddrs: noAddrs, Docker: f})
 		if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
 			t.Fatalf("%s failing: no error", fail)
 		}
 		if len(f.objects) != 0 {
 			t.Fatalf("%s failing: left %+v", fail, f.objects)
 		}
+		if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); !errors.Is(err, env.ErrNothingMade) {
+			t.Fatalf("%s failing and cleaned up: %v", fail, err)
+		}
+	}
+	// A cleanup that fails: not "nothing made".
+	f0 := newFake(t)
+	f0.failRun = "create"
+	f0.before = func(args []string) {
+		if args[0] == "rm" {
+			f0.failRun = "rm"
+		}
+	}
+	if _, err := New(Options{HostAddrs: noAddrs, Docker: f0}).Create(context.Background(), img, "burner-linux-abcdefghij"); errors.Is(err, env.ErrNothingMade) {
+		t.Fatalf("a cleanup that failed said nothing was left: %v", err)
 	}
 	// A context that ends mid-create: the cleanup goes on all the same.
 	f := newFake(t)
@@ -421,7 +436,7 @@ func TestCreateFailureLeavesNothing(t *testing.T) {
 			cancel()
 		}
 	}
-	if _, err := New(Options{Docker: f}).Create(ctx, img, "burner-linux-abcdefghij"); err == nil {
+	if _, err := New(Options{HostAddrs: noAddrs, Docker: f}).Create(ctx, img, "burner-linux-abcdefghij"); err == nil {
 		t.Fatal("a cancelled create succeeded")
 	}
 	if len(f.objects) != 0 {
@@ -447,7 +462,7 @@ func TestRuleReadBackWhole(t *testing.T) {
 	for name, set := range cases {
 		f := newFake(t)
 		set(f)
-		_, err := New(Options{Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij")
+		_, err := New(Options{HostAddrs: noAddrs, Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij")
 		if err == nil || !strings.Contains(err.Error(), "doesn't start") {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -462,7 +477,7 @@ func TestRuleReadBackWhole(t *testing.T) {
 func TestHolderByID(t *testing.T) {
 	f := newFake(t)
 	f.holderTag = "sha256:" + strings.Repeat("9", 64) + "|"
-	if _, err := New(Options{Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
+	if _, err := New(Options{HostAddrs: noAddrs, Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
 		t.Fatal("ran a holder image that isn't burner's")
 	}
 	if len(f.ran("run")) != 0 {
@@ -472,7 +487,7 @@ func TestHolderByID(t *testing.T) {
 
 func TestExecKeepsValuesOffTheCommandLine(t *testing.T) {
 	f := newFake(t)
-	d := New(Options{Docker: f})
+	d := New(Options{HostAddrs: noAddrs, Docker: f})
 	h := "burner-linux-abcdefghij"
 	f.put("container", h, strings.Repeat("a", 64), h)
 	var out bytes.Buffer
@@ -508,7 +523,7 @@ func TestExecExitCodes(t *testing.T) {
 	setup := func() (*fakeDocker, *Docker) {
 		f := newFake(t)
 		f.put("container", h, strings.Repeat("a", 64), h)
-		return f, New(Options{Docker: f})
+		return f, New(Options{HostAddrs: noAddrs, Docker: f})
 	}
 	for _, want := range []int{0, 1, 7, 125, 126, 127, 137} {
 		f, d := setup()
@@ -545,7 +560,7 @@ func TestExecStreamsTogether(t *testing.T) {
 	f.put("container", h, strings.Repeat("a", 64), h)
 	f.streams = true
 	var out bytes.Buffer
-	if _, err := New(Options{Docker: f}).Exec(context.Background(), h, env.Command{Args: []string{"x"}}, &out); err != nil {
+	if _, err := New(Options{HostAddrs: noAddrs, Docker: f}).Exec(context.Background(), h, env.Command{Args: []string{"x"}}, &out); err != nil {
 		t.Fatal(err)
 	}
 	if n := strings.Count(out.String(), "line\n"); n != 1000 {
@@ -559,7 +574,7 @@ func TestCancelledExecKills(t *testing.T) {
 	f := newFake(t)
 	f.put("container", h, strings.Repeat("a", 64), h)
 	f.execBlock = true
-	d := New(Options{Docker: f})
+	d := New(Options{HostAddrs: noAddrs, Docker: f})
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := d.Exec(ctx, h, env.Command{Args: []string{"sleep", "300"}}, io.Discard); !errors.Is(err, context.DeadlineExceeded) {
@@ -573,7 +588,7 @@ func TestCancelledExecKills(t *testing.T) {
 }
 
 func TestBadHandles(t *testing.T) {
-	d := New(Options{Docker: newFake(t)})
+	d := New(Options{HostAddrs: noAddrs, Docker: newFake(t)})
 	for _, h := range []string{"", "Burner", "a b", "../x", "-x", "burner-", strings.Repeat("a", 64),
 		"deadbeef", "abc123", "burner-" + strings.Repeat("a", 60)} {
 		if _, err := d.Find(context.Background(), h); err == nil {
@@ -592,7 +607,7 @@ func TestBadHandles(t *testing.T) {
 func TestCreateChecksTheID(t *testing.T) {
 	f := newFake(t)
 	f.next = -1 << 40 // makes the next "ID" a negative number's hex: not 64 hex digits
-	if _, err := New(Options{Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
+	if _, err := New(Options{HostAddrs: noAddrs, Docker: f}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
 		t.Fatal("a non-ID taken")
 	}
 }
@@ -611,7 +626,7 @@ func TestCLIEnvironmentIsReserved(t *testing.T) {
 // comes from inside the instance (a job can make its exit file endless).
 func TestAnswersBounded(t *testing.T) {
 	big := &bigDocker{}
-	d := New(Options{Docker: big})
+	d := New(Options{HostAddrs: noAddrs, Docker: big})
 	if _, err := d.run(context.Background(), "exec", "x"); !errors.Is(err, errTooLong) {
 		t.Fatalf("%v", err)
 	}
@@ -648,7 +663,7 @@ func TestNoFileNoCode(t *testing.T) {
 		f := newFake(t)
 		f.put("container", h, strings.Repeat("a", 64), h)
 		set(f)
-		if code, err := New(Options{Docker: f}).Exec(context.Background(), h, env.Command{Args: []string{"x"}}, io.Discard); !errors.Is(err, env.ErrNoExitCode) || code != -1 {
+		if code, err := New(Options{HostAddrs: noAddrs, Docker: f}).Exec(context.Background(), h, env.Command{Args: []string{"x"}}, io.Discard); !errors.Is(err, env.ErrNoExitCode) || code != -1 {
 			t.Errorf("%s: %d %v", name, code, err)
 		}
 	}
@@ -658,7 +673,7 @@ func TestNoFileNoCode(t *testing.T) {
 func TestFailedRemovalIsOwed(t *testing.T) {
 	for _, fail := range []string{"rm", "network rm"} {
 		f := newFake(t)
-		d := New(Options{Docker: f})
+		d := New(Options{HostAddrs: noAddrs, Docker: f})
 		h := "burner-linux-abcdefghij"
 		if _, err := d.Create(context.Background(), img, h); err != nil {
 			t.Fatal(err)
@@ -673,7 +688,7 @@ func TestFailedRemovalIsOwed(t *testing.T) {
 // Ready asks for the holder image again: one removed since is built anew.
 func TestReadyAsksAgain(t *testing.T) {
 	f := newFake(t)
-	d := New(Options{Docker: f})
+	d := New(Options{HostAddrs: noAddrs, Docker: f})
 	if err := d.Ready(context.Background(), img); err != nil {
 		t.Fatal(err)
 	}
@@ -721,5 +736,65 @@ func TestImageNotFoundShortForm(t *testing.T) {
 func TestErrorsArePrintable(t *testing.T) {
 	if got := printable("a\x1b[31mred\x07\nb\u0085c"); got != "a[31mred\nbc" {
 		t.Fatalf("%q", got)
+	}
+}
+
+func noAddrs() ([]net.IP, error) { return nil, nil }
+
+// The host's own public addresses are refused too, each as a /32, asked at
+// each create; private, loopback and IPv6 ones are left to the ranges.
+func TestHostAddressesRefused(t *testing.T) {
+	f := newFake(t)
+	host := []string{"1.2.3.4/32", "8.8.4.4/32"}
+	f.rules = handListing() + "-A OUTPUT -d 1.2.3.4/32 -j REJECT --reject-with icmp-port-unreachable\n" +
+		"-A OUTPUT -d 8.8.4.4/32 -j REJECT --reject-with icmp-port-unreachable\n"
+	addrs := func() ([]net.IP, error) {
+		return []net.IP{net.ParseIP("8.8.4.4"), net.ParseIP("10.0.0.5"), net.ParseIP("127.0.0.1"),
+			net.ParseIP("1.2.3.4"), net.ParseIP("2001:db8::1"), net.ParseIP("8.8.4.4")}, nil
+	}
+	d := New(Options{HostAddrs: addrs, Docker: f})
+	if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); err != nil {
+		t.Fatal(err)
+	}
+	script := f.ran("run")[0]
+	for _, h := range host {
+		if !strings.Contains(script[len(script)-1], "-d "+h+" -j REJECT") {
+			t.Errorf("the holder doesn't refuse %s", h)
+		}
+	}
+	if strings.Contains(script[len(script)-1], "10.0.0.5") {
+		t.Error("a private address listed on its own")
+	}
+	// Without them in place, no job.
+	f2 := newFake(t)
+	if _, err := New(Options{HostAddrs: addrs, Docker: f2}).Create(context.Background(), img, "burner-linux-abcdefghij"); err == nil {
+		t.Fatal("a rule without the host's addresses accepted")
+	}
+}
+
+// The host's addresses are asked at each create; a listing that fails makes
+// no instance.
+func TestHostAddressesAskedEachCreate(t *testing.T) {
+	calls := 0
+	addrs := func() ([]net.IP, error) {
+		calls++
+		if calls == 2 {
+			return nil, errors.New("no listing")
+		}
+		return nil, nil
+	}
+	f := newFake(t)
+	d := New(Options{HostAddrs: addrs, Docker: f})
+	if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Create(context.Background(), img, "burner-linux-bbbbbbbbbb"); err == nil {
+		t.Fatal("made without knowing the host's addresses")
+	}
+	if calls != 2 {
+		t.Fatalf("asked %d times for two creates", calls)
+	}
+	if _, ok := f.objects["container/burner-linux-bbbbbbbbbb"]; ok {
+		t.Fatal("left")
 	}
 }

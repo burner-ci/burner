@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -234,6 +236,36 @@ func TestNetworkRule(t *testing.T) {
 		{"the cloud metadata address", "169.254.169.254", "169.254.169.254", []string{"80"}},
 		{"Azure's host address", "168.63.129.16", "168.63.129.16", []string{"80", "32526"}},
 	}
+	// The host's own public addresses, each with a service listening on it.
+	pub, err := d.hostPublic()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := os.Getenv("BURNER_TEST_HOST_ADDR"); want != "" && !slices.Contains(pub, want+"/32") {
+		t.Fatalf("the machine has the public address %s, and burner doesn't list it: %v", want, pub)
+	}
+	if len(pub) == 0 {
+		t.Logf("the host's public addresses: this machine has none on its interfaces, so that case can't be tried here")
+	}
+	for _, p := range pub {
+		ip := strings.TrimSuffix(p, "/32")
+		l, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		port := fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
+		targets = append(targets, target{"the host's public address " + ip, ip, ip, []string{port}})
+	}
 	for _, tg := range targets {
 		if tg.jobHost == "" {
 			t.Logf("%s: not known on this machine, skipped", tg.name)
@@ -313,18 +345,23 @@ func TestRootCantUndoTheRule(t *testing.T) {
 func TestNoRuleNoJob(t *testing.T) {
 	base := alpine()
 	img := holderImageID(t, base)
+	host, err := base.hostPublic()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := RuleScript(host...) // with this machine's public addresses, as Create makes it
 	ready := "touch /run/burner-ready\n"
 	v6check := "[ \"$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)\" = 1 ]\n"
 	cases := map[string]Options{
 		"fails":          {HolderScript: "echo no firewall here >&2; exit 3"},
-		"partial":        {HolderScript: strings.Replace(RuleScript(), "iptables -w -A OUTPUT -d 169.254.0.0/16 -j REJECT\n", "", 1)},
-		"an ACCEPT more": {HolderScript: strings.Replace(RuleScript(), ready, "iptables -w -I OUTPUT 1 -j ACCEPT\n"+ready, 1)},
+		"partial":        {HolderScript: strings.Replace(rule, "iptables -w -A OUTPUT -d 169.254.0.0/16 -j REJECT\n", "", 1)},
+		"an ACCEPT more": {HolderScript: strings.Replace(rule, ready, "iptables -w -I OUTPUT 1 -j ACCEPT\n"+ready, 1)},
 		// IPv6 left on, and the script doesn't check it: Create's own
 		// read-back must.
-		"IPv6 on": {HolderScript: strings.Replace(RuleScript(), v6check, "", 1), noIPv6Sysctl: true},
+		"IPv6 on": {HolderScript: strings.Replace(rule, v6check, "", 1), noIPv6Sysctl: true},
 	}
 	for name, o := range cases {
-		if !strings.Contains(RuleScript(), v6check) || !strings.Contains(RuleScript(), ready) {
+		if !strings.Contains(rule, v6check) || !strings.Contains(rule, ready) {
 			t.Fatal("the script changed: fix the cases")
 		}
 		o.User, o.ReadyTimeout = "root", 15*time.Second
