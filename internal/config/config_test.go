@@ -274,3 +274,16 @@ func TestServedDanglingSymlink(t *testing.T) {
 		t.Fatalf("after the remedy: %v", err)
 	}
 }
+
+func TestAttentionCommand(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, SettingsFile), []byte("format = 1\n[attention]\ncommand = [\"/usr/local/bin/notify\", \"burner\"]\n"), 0o600)
+	s, err := LoadSettings(fsys.OS{}, dir)
+	if err != nil || len(s.Attention.Command) != 2 {
+		t.Fatalf("%+v %v", s, err)
+	}
+	os.WriteFile(filepath.Join(dir, SettingsFile), []byte("format = 1\n[attention]\ncommand = [\"notify\"]\n"), 0o600)
+	if _, err := LoadSettings(fsys.OS{}, dir); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("a command by name accepted: %v", err)
+	}
+}

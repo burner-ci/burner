@@ -41,10 +41,10 @@ type Fake struct {
 	Reassign time.Duration
 	// Poll is the watcher's tick.
 	Poll time.Duration
-	// LagCounts makes the counts that come with a message those from before
-	// it, as GitHub's were seen to on 2026-11-29 (with a job's end and the
-	// next job's assignment in one message, the counts had the first and not
-	// the second); a later message brings them as they are.
+	// LagCounts makes the counts that come with an end (a job's, or an
+	// assignment's) those from before the message, as GitHub's were seen to
+	// be at times on 2026-11-29; counts with an assignment alone are right. A
+	// later message brings them as they are.
 	LagCounts bool
 	// GitHub's counts were also seen right at once, as without LagCounts.
 	// NoFollowUp: with LagCounts, no message brings the counts right; the
@@ -312,8 +312,21 @@ func (f *Fake) serve(ctx context.Context, queueID int, s *session, capacity func
 		if len(q.pending) > 0 && q.pending[len(q.pending)-1].Kind != forge.EventStats {
 			st := f.stats(queueID)
 			if f.LagCounts {
-				st, q.prev = q.prev, st
-				q.stale = st != q.prev
+				// Counts that come with an end (a job's, or an assignment's)
+				// are those from before the message; with an assignment
+				// alone, they are right (both seen on 2026-11-29).
+				ends := false
+				for i := len(q.pending) - 1; i >= 0 && q.pending[i].Kind != forge.EventStats; i-- {
+					if q.pending[i].Kind == forge.EventJobEnded {
+						ends = true
+					}
+				}
+				now := st
+				if ends {
+					st = q.prev
+				}
+				q.prev = now
+				q.stale = st != now
 			}
 			q.pending = append(q.pending, forge.Event{Kind: forge.EventStats, Stats: st})
 		}

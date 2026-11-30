@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -39,6 +40,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/burner-ci/burner/internal/api"
 	"github.com/burner-ci/burner/internal/engine"
 	"github.com/burner-ci/burner/internal/forge"
 	"github.com/burner-ci/burner/internal/forge/github"
@@ -896,4 +898,118 @@ func hostPublicV4() ([]string, error) {
 
 func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+// Step 5: status, logs and the host kept awake, on a real job, through the
+// local API; and the API gone when burner stops.
+func TestRealJobStatusAndLogs(t *testing.T) {
+	s := newSetup(t, 1)
+	p := s.start(t, "run", nil)
+	p.wait(t, "serving", 2*time.Minute, func(l string) bool { return strings.Contains(l, "serving scale set") })
+	defer s.deleteScaleSets(t, p.log())
+	c := api.Dial(s.state)
+	id := s.dispatch(t, "jobs.yml", s.label, map[string]string{"n": "[1]", "sleep": "45"})
+	s.waitJob(t, id, "in_progress", 4*time.Minute)
+	var st api.Status
+	deadline := time.Now().Add(time.Minute)
+	for {
+		var err error
+		st, err = c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Awake && len(st.Attempts) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status while the job runs: %+v", st)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	t.Logf("status while it runs: process %d, runner %s, %d attempt (%s, %s), awake %v, pool %+v, targets %+v",
+		st.PID, st.Runner.Version, len(st.Attempts), st.Attempts[0].Handle, st.Attempts[0].Phase, st.Awake, st.Pools, st.Targets)
+	if out, err := exec.Command("pmset", "-g", "assertions").Output(); err == nil {
+		for _, l := range strings.Split(string(out), "\n") {
+			if strings.Contains(l, "caffeinate") {
+				t.Logf("macOS, meanwhile: %s", strings.TrimSpace(l))
+			}
+		}
+	}
+	lines, err := c.Logs(context.Background(), 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobLines := 0
+	for _, l := range lines {
+		if strings.Contains(l, " job| ") {
+			jobLines++
+		}
+	}
+	if jobLines == 0 {
+		t.Fatalf("no runner line in the log, marked as the job's:\n%s", strings.Join(lines, "\n"))
+	}
+	t.Logf("%d of the log's %d lines are the runner's, marked; one: %s", jobLines, len(lines), func() string {
+		for _, l := range lines {
+			if strings.Contains(l, " job| ") && strings.Contains(l, "Running job") {
+				return l
+			}
+		}
+		return ""
+	}())
+	if c := s.waitRun(t, id, 5*time.Minute); c != "success" {
+		t.Fatal(c)
+	}
+	s.clean(t, 2*time.Minute, p)
+	st, _ = c.Status(context.Background())
+	if st.Awake || len(st.History) == 0 {
+		t.Fatalf("after: awake %v, history %+v", st.Awake, st.History)
+	}
+	t.Logf("after: awake %v; history's last: %+v", st.Awake, st.History[len(st.History)-1])
+	p.cmd.Process.Signal(syscall.SIGINT)
+	<-p.done
+	p.done <- nil
+	if _, err := c.Status(context.Background()); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("after burner stopped: %v", err)
+	}
+	if _, err := os.Stat(api.Socket(s.state)); err == nil {
+		t.Fatal("the socket was left")
+	}
+}
+
+// Step 5: the attention list, with its command, on a real repo refused (its
+// name served under another ID).
+func TestRealAttention(t *testing.T) {
+	s := newSetup(t, 1)
+	out := filepath.Join(t.TempDir(), "calls")
+	script := filepath.Join(t.TempDir(), "notify")
+	os.WriteFile(script, []byte("#!/bin/sh\nenv | sort >> '"+out+"'\necho --- >> '"+out+"'\n"), 0o755)
+	os.WriteFile(filepath.Join(s.config, "config.toml"), []byte(fmt.Sprintf("format = 1\n[pools]\ncontainers = 1\n[attention]\ncommand = [%q]\n", script)), 0o600)
+	b, _ := os.ReadFile(filepath.Join(s.config, "repos.toml"))
+	re := regexp.MustCompile(`id = (\d+)`)
+	m := re.FindSubmatch(b)
+	id, _ := strconv.ParseInt(string(m[1]), 10, 64)
+	os.WriteFile(filepath.Join(s.config, "repos.toml"), re.ReplaceAll(b, []byte(fmt.Sprintf("id = %d", id+1))), 0o600)
+	p := s.start(t, "run", nil, "GH_DEBUG=do-not-pass")
+	p.wait(t, "refused", 2*time.Minute, func(l string) bool { return strings.Contains(l, "needs attention") })
+	deadline := time.Now().Add(30 * time.Second)
+	var calls []byte
+	for time.Now().Before(deadline) {
+		calls, _ = os.ReadFile(out)
+		if len(calls) > 0 {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	t.Logf("the attention command got:\n%s", calls)
+	if !strings.Contains(string(calls), "BURNER_ATTENTION=appeared") || !strings.Contains(string(calls), "BURNER_ATTENTION_KEY=refused:") {
+		t.Fatal("not told")
+	}
+	if strings.Contains(string(calls), "do-not-pass") || strings.Contains(string(calls), "TOKEN") {
+		t.Fatal("the command got burner's environment")
+	}
+	st, err := api.Dial(s.state).Status(context.Background())
+	if err != nil || len(st.Attention) == 0 {
+		t.Fatalf("%+v %v", st.Attention, err)
+	}
+	t.Logf("status: %s: %s; remedy: %s", st.Attention[0].Key, st.Attention[0].Cause, st.Attention[0].Remedy)
 }

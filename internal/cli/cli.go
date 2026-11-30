@@ -33,6 +33,11 @@ type Deps struct {
 	Version        string
 	// Serve is burner run: the engine in the foreground until ctx ends.
 	Serve func(ctx context.Context) error
+	// Service is the running burner and what its commands say without one.
+	Service Service
+	// Tokens keeps burner's token; ReadSecret reads one, without echo.
+	Tokens     Tokens
+	ReadSecret func(prompt io.Writer) (string, error)
 }
 
 const usage = `burner: self-hosted CI runners that are used once.
@@ -46,6 +51,17 @@ const usage = `burner: self-hosted CI runners that are used once.
       the repositories served here, and their environments
   burner run
       serve their jobs, in the foreground, until Ctrl-C (linux only, for now)
+  burner status
+      what burner does here: jobs under way, what needs you, the last jobs
+  burner logs [-f] [-n N]
+      burner's log; lines marked "job|" are a job's runner's
+  burner env list | check
+      the environments here, and whether each can take a job
+  burner doctor
+      checks burner's sign-in, gh, Docker, its files and each repo served
+  burner token set | remove
+      keep a fine-grained GitHub token for burner, read from standard input
+      (used when gh isn't installed or signed in)
   burner version
 `
 
@@ -63,6 +79,16 @@ func Run(ctx context.Context, args []string, d Deps) int {
 		err = remove(ctx, args[1:], d)
 	case "list":
 		err = list(args[1:], d)
+	case "status":
+		err = status(ctx, args[1:], d)
+	case "logs":
+		err = logs(ctx, args[1:], d)
+	case "env":
+		err = envCmd(ctx, args[1:], d)
+	case "doctor":
+		err = doctor(ctx, args[1:], d)
+	case "token":
+		err = tokenCmd(ctx, args[1:], d)
 	case "run":
 		if len(args) > 1 {
 			err = &usageError{"run takes no arguments"}
@@ -83,6 +109,8 @@ func Run(ctx context.Context, args []string, d Deps) int {
 	switch {
 	case err == nil:
 		return 0
+	case errors.Is(err, errChecks):
+		return 1
 	case errors.As(err, &ue):
 		fmt.Fprintf(d.Stderr, "burner: %v\n\n%s", err, usage)
 		return 2

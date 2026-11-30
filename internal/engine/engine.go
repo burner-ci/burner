@@ -58,7 +58,18 @@ type Config struct {
 	// Owner is the session owner told to GitHub: this machine.
 	Owner string
 	Log   io.Writer
-	Now   func() time.Time
+	// Logf, when set, takes burner's lines instead of Log; JobLog takes the
+	// lines a runner prints, which are in part the job's.
+	Logf   func(format string, args ...any)
+	JobLog func(handle, line string)
+	// Attention is section 6's list; Awake keeps the host awake while a job
+	// runs. Either may be nil.
+	Attention Attention
+	Awake     Awake
+	// SignIn says whether an error of the forge's check is burner's sign-in
+	// failing (the token missing or refused).
+	SignIn func(error) bool
+	Now    func() time.Time
 
 	// NoJob: a runner that waits this long without a job is given up
 	// (section 6: three minutes).
@@ -92,9 +103,26 @@ type Config struct {
 	Retry time.Duration
 }
 
+// Attention is the list of what needs the user (section 6).
+type Attention interface {
+	Raise(key, cause, remedy string)
+	Clear(key string)
+}
+
+// Awake keeps the host awake while it is held.
+type Awake interface {
+	Hold()
+	Release()
+}
+
 // Engine serves its targets until its context ends.
 type Engine struct {
 	c Config
+
+	tmplMu    sync.Mutex
+	template  string    // the runner image a new attempt uses
+	notReady  bool      // Ready failed last: checked again until it doesn't
+	readyNext time.Time // when
 
 	mu       sync.Mutex
 	targets  []*target
@@ -233,7 +261,7 @@ func New(c Config) *Engine {
 	if c.Liveness == nil {
 		c.Liveness = ledger.Processes{}
 	}
-	e := &Engine{c: c, giving: map[string]time.Time{}, cancels: map[string]context.CancelFunc{},
+	e := &Engine{c: c, template: c.Template, giving: map[string]time.Time{}, cancels: map[string]context.CancelFunc{},
 		lingers: map[string]time.Time{}, busy: map[string]bool{}, wake: make(chan struct{}, 1),
 		events: make(chan event, 256)}
 	for _, t := range c.Targets {
@@ -243,9 +271,40 @@ func New(c Config) *Engine {
 }
 
 func (e *Engine) logf(format string, args ...any) {
+	if e.c.Logf != nil {
+		e.c.Logf("%s", printable(fmt.Sprintf(format, args...), 2000))
+		return
+	}
 	e.logMu.Lock()
 	defer e.logMu.Unlock()
 	fmt.Fprintf(e.c.Log, "%s %s\n", e.c.Now().Format("15:04:05"), printable(fmt.Sprintf(format, args...), 2000))
+}
+
+func (e *Engine) raise(key, cause, remedy string) {
+	if e.c.Attention != nil {
+		e.c.Attention.Raise(key, cause, remedy)
+	}
+}
+
+func (e *Engine) clear(key string) {
+	if e.c.Attention != nil {
+		e.c.Attention.Clear(key)
+	}
+}
+
+// Template is the runner image new attempts use.
+func (e *Engine) Template() string {
+	e.tmplMu.Lock()
+	defer e.tmplMu.Unlock()
+	return e.template
+}
+
+// SetTemplate makes new attempts use another runner image; those under way
+// keep theirs.
+func (e *Engine) SetTemplate(t string) {
+	e.tmplMu.Lock()
+	defer e.tmplMu.Unlock()
+	e.template = t
 }
 
 func (e *Engine) poke() {
@@ -320,6 +379,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			e.endLingering()
 			e.reconcileOwed(ctx)
+			e.recheck(ctx)
 		}
 		e.giveUps(ctx)
 		e.schedule(ctx)
@@ -328,6 +388,23 @@ func (e *Engine) Run(ctx context.Context) error {
 
 func (e *Engine) recover(ctx context.Context, first bool) {
 	rep, err := e.c.Ledger.Recover(ctx, e.c.Liveness, e.c.Settlers)
+	if err == nil {
+		stuck := 0
+		var last string
+		for _, a := range rep.Owed {
+			if a.Tries >= 3 {
+				stuck++
+				last = a.LastError
+			}
+		}
+		if stuck > 0 {
+			e.raise("cleanup", fmt.Sprintf("%d instances or runners couldn't be cleaned up after 3 tries (last: %s); "+
+				"an instance that stays holds its pool's place", stuck, last),
+				"burner status lists them; burner doctor checks Docker and GitHub; they are tried again")
+		} else {
+			e.clear("cleanup")
+		}
+	}
 	switch {
 	case err != nil:
 		e.logf("recovering the ledger: %v", err)
@@ -391,8 +468,13 @@ func (e *Engine) prepare(ctx context.Context, t *target) error {
 func (e *Engine) admit(ctx context.Context, t *target) error {
 	info, err := e.c.Forge.Check(ctx, t.Repo)
 	if err != nil {
+		if e.c.SignIn != nil && e.c.SignIn(err) {
+			e.raise("sign-in", "burner's GitHub sign-in fails: "+err.Error(),
+				"sign gh in ('gh auth login') or set a token ('burner token set'); burner doctor checks it")
+		}
 		return err
 	}
+	e.clear("sign-in")
 	if _, err := policy.AdmitServed(info, t.RepoID, t.Public); err != nil {
 		e.mu.Lock()
 		was := t.refused
@@ -401,6 +483,12 @@ func (e *Engine) admit(ctx context.Context, t *target) error {
 		if was == "" {
 			e.logf("%s: refused, its jobs wait: %v", t.Repo, err)
 		}
+		remedy := "its jobs wait; checked again every five minutes"
+		var r *policy.Refusal
+		if errors.As(err, &r) && r.Remedy != "" {
+			remedy = r.Remedy
+		}
+		e.raise("refused:"+t.Repo.String(), err.Error(), remedy)
 		return err
 	}
 	e.mu.Lock()
@@ -410,6 +498,7 @@ func (e *Engine) admit(ctx context.Context, t *target) error {
 	if was != "" {
 		e.logf("%s: admitted again", t.Repo)
 	}
+	e.clear("refused:" + t.Repo.String())
 	return nil
 }
 
@@ -583,6 +672,44 @@ func (e *Engine) byRunner(t *target, name string, fn func(ledger.Attempt)) {
 	}
 }
 
+// recheck asks again, whether or not a job comes, what put an item on the
+// attention list: a refused repo after RecheckRefused, a template that wasn't
+// ready after Retry. Its item clears when it's put right.
+func (e *Engine) recheck(ctx context.Context) {
+	now := e.c.Now()
+	for _, t := range e.targets {
+		e.mu.Lock()
+		due := t.ready && t.refused != "" && !now.Before(t.recheck)
+		e.mu.Unlock()
+		if due {
+			e.background("admit:"+t.Queue, func() {
+				cctx, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				e.admit(cctx, t)
+			})
+		}
+	}
+	e.tmplMu.Lock()
+	due := e.notReady && !now.Before(e.readyNext)
+	if due {
+		e.readyNext = now.Add(e.c.Retry)
+	}
+	tmpl := e.template
+	e.tmplMu.Unlock()
+	if due {
+		e.background("ready", func() {
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			defer cancel()
+			if e.c.Env.Ready(cctx, tmpl) == nil {
+				e.tmplMu.Lock()
+				e.notReady = false
+				e.tmplMu.Unlock()
+				e.clear("ready:" + e.c.Backend)
+			}
+		})
+	}
+}
+
 // endLingering ends the runners still running past Linger after GitHub said
 // their job ended.
 func (e *Engine) endLingering() {
@@ -653,6 +780,9 @@ func (e *Engine) reconcile(ctx context.Context, t *target) bool {
 			e.c.Ledger.JobEnded(ForgeName, t.Repo.String(), a.RunnerName, "ended while burner wasn't listening")
 			e.logf("%s: %s's job ended while burner wasn't listening", t.Repo, a.RunnerName)
 			e.mu.Lock()
+			// Over, as a job GitHub says ended is: its counts may still have
+			// it, and no instance is made for it.
+			t.ended(a.RunnerName, true, e.c.Now())
 			_, live := e.cancels[a.ID]
 			if live {
 				e.lingers[a.ID] = e.c.Now().Add(e.c.Linger) // its runner ends on its own, or is ended
@@ -765,13 +895,25 @@ func (e *Engine) begin(ctx context.Context, t *target) (ledger.Attempt, bool) {
 		}
 		return ledger.Attempt{}, false
 	}
-	if err := e.c.Env.Ready(cctx, e.c.Template); err != nil {
+	tmpl := e.Template()
+	if err := e.c.Env.Ready(cctx, tmpl); err != nil && ctx.Err() != nil {
+		return ledger.Attempt{}, false // burner stops: nothing to say of the template
+	} else if err != nil {
 		e.logf("%s: the template isn't ready: %v", t.Repo, err)
+		e.raise("ready:"+e.c.Backend, "the "+e.c.Backend+" environment can't take a job: "+err.Error(),
+			"burner env check says more; jobs wait in GitHub's queue meanwhile")
+		e.tmplMu.Lock()
+		e.notReady, e.readyNext = true, e.c.Now().Add(e.c.Retry)
+		e.tmplMu.Unlock()
 		e.pause(t)
 		return ledger.Attempt{}, false
 	}
+	e.clear("ready:" + e.c.Backend)
+	e.tmplMu.Lock()
+	e.notReady = false
+	e.tmplMu.Unlock()
 	a, err := e.c.Ledger.Begin(ledger.Spec{Forge: ForgeName, Repo: t.Repo.String(), Queue: t.Queue, Label: t.Labels[0],
-		Pool: t.Pool, Backend: e.c.Backend, Template: e.c.Template, HandlePrefix: t.HandlePrefix}, e.c.PoolSize(t.Pool))
+		Pool: t.Pool, Backend: e.c.Backend, Template: tmpl, HandlePrefix: t.HandlePrefix}, e.c.PoolSize(t.Pool))
 	switch {
 	case errors.Is(err, ledger.ErrPoolFull):
 		return ledger.Attempt{}, false
@@ -814,7 +956,7 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 	}
 	e.logf("%s: %s: making instance %s", t.Repo, t.Queue, a.Handle)
 	cctx, cancel := context.WithTimeout(ctx, e.c.CreateTimeout)
-	instanceID, err := e.c.Env.Create(cctx, e.c.Template, a.Handle)
+	instanceID, err := e.c.Env.Create(cctx, a.Template, a.Handle)
 	cancel()
 	if err != nil {
 		if errors.Is(err, env.ErrNothingMade) {
@@ -833,7 +975,7 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 		fail("starting the instance", err)
 		return
 	}
-	prof, err := e.c.Env.Profile(e.c.Template)
+	prof, err := e.c.Env.Profile(a.Template)
 	if err != nil {
 		fail("the template's profile", err)
 		return
@@ -867,7 +1009,28 @@ func (e *Engine) attempt(ctx context.Context, t *target, a ledger.Attempt) {
 	listening := make(chan struct{})
 	var once sync.Once
 	var said sync.Map // each of the runner's lines is acted on once: it prints some twice
+	var held sync.Once
+	defer func() {
+		if _, ok := said.Load("held"); ok && e.c.Awake != nil {
+			e.c.Awake.Release()
+		}
+	}()
+	jobLines := 0
 	lines := &lineWriter{fn: func(l string) {
+		// The runner's own lines, not its trace (it prints each twice, the
+		// second as "[RUNNER … ] WRITE LINE"), at most 300 a job: burner's
+		// lines mustn't drown in them.
+		if e.c.JobLog != nil && jobLines < 300 && !strings.HasPrefix(strings.TrimSpace(l), "[RUNNER ") &&
+			!strings.HasPrefix(strings.TrimSpace(l), "[WORKER ") {
+			jobLines++
+			e.c.JobLog(a.Handle, l)
+		}
+		if strings.Contains(l, lineRunning) && e.c.Awake != nil {
+			held.Do(func() {
+				said.Store("held", true)
+				e.c.Awake.Hold()
+			})
+		}
 		for _, key := range []string{lineListening, lineRunning} {
 			if strings.Contains(l, key) {
 				if _, dup := said.LoadOrStore(key, true); dup {
@@ -952,7 +1115,9 @@ func (e *Engine) runnerLine(t *target, a ledger.Attempt, l string) {
 		e.logf("%s: %s: runner waits for a job", t.Repo, a.Handle)
 	case strings.Contains(l, lineRunning):
 		e.c.Ledger.Running(a.ID)
-		e.logf("%s: %s: %s", t.Repo, a.Handle, printable(l, 200))
+		// burner's own words: the job's name is the job's, and stays in the
+		// runner's lines, marked.
+		e.logf("%s: %s: the runner took its job", t.Repo, a.Handle)
 	}
 }
 
@@ -1100,4 +1265,35 @@ func (w *lineWriter) flush() {
 		w.fn(string(w.buf))
 		w.buf = nil
 	}
+}
+
+// TargetState is what status shows of a target.
+type TargetState struct {
+	Repo        string      `json:"repo"`
+	Queue       string      `json:"queue"`
+	ScaleSet    int         `json:"scale_set,omitempty"`
+	Labels      []string    `json:"labels"`
+	Pool        string      `json:"pool"`
+	Watched     bool        `json:"watched"`
+	Connected   bool        `json:"connected"`
+	Counts      forge.Stats `json:"counts"`
+	Refused     string      `json:"refused,omitempty"`
+	PausedUntil time.Time   `json:"paused_until,omitzero"`
+}
+
+// Snapshot is what the engine knows of its targets now.
+func (e *Engine) Snapshot() []TargetState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.c.Now()
+	var out []TargetState
+	for _, t := range e.targets {
+		ts := TargetState{Repo: t.Repo.String(), Queue: t.Queue, ScaleSet: t.q.ID, Labels: slices.Clone(t.Labels), Pool: t.Pool,
+			Watched: t.ready, Connected: t.connected && t.known, Counts: t.stats, Refused: t.refused}
+		if now.Before(t.pauseUntil) {
+			ts.PausedUntil = t.pauseUntil
+		}
+		out = append(out, ts)
+	}
+	return out
 }
