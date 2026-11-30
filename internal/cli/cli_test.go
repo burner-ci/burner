@@ -64,6 +64,11 @@ type env struct {
 	remote string
 	goos   string
 	goarch string
+	// answer is what the person types when asked; asked counts the
+	// questions; noTerminal: there is nobody to ask.
+	answer     string
+	asked      []string
+	noTerminal bool
 }
 
 var (
@@ -86,6 +91,10 @@ func newEnv(t *testing.T) *env {
 func (e *env) run(args ...string) (code int, stdout, stderr string) {
 	var out, errOut bytes.Buffer
 	code = Run(context.Background(), args, Deps{
+		Ask: func(q string) (string, bool) {
+			e.asked = append(e.asked, q)
+			return e.answer, !e.noTerminal
+		},
 		ConfigDir: e.dir, FS: fsys.OS{}, GitHub: e.gh,
 		Remote: func(context.Context) (string, error) {
 			if e.remote == "" {
@@ -136,7 +145,7 @@ func TestAddTwiceMergesEnvironments(t *testing.T) {
 	e := newEnv(t)
 	e.must(0, "add", "octo/demo")
 	e.must(2, "--env", "macos,linux-vm", "add") // flags before the command are not flags
-	out, _ := e.must(0, "add", "--env", "macos,linux-vm", "OCTO/demo")
+	out, _ := e.must(0, "add", "--env", "macos,linux-vm", "OCTO/demo", "--allow-local-network")
 	s := e.served()
 	if len(s.Repos) != 1 || strings.Join(s.Repos[0].Envs, ",") != "linux,linux-vm,macos" {
 		t.Fatalf("%+v", s.Repos)
@@ -164,7 +173,7 @@ func TestAddPublic(t *testing.T) {
 		t.Fatal(out)
 	}
 	// A later add without --public: the opt-in, once given, stays and admits it.
-	e.must(0, "add", "octo/open", "--env", "macos")
+	e.must(0, "add", "octo/open", "--env", "macos", "--allow-local-network")
 	if s := e.served(); !s.Repos[0].Public || strings.Join(s.Repos[0].Envs, ",") != "linux,macos" {
 		t.Fatalf("%+v", s.Repos)
 	}
@@ -175,7 +184,7 @@ func TestRename(t *testing.T) {
 	e := newEnv(t)
 	e.must(0, "add", "octo/demo")
 	e.gh.rename(10, "octo/renamed")
-	out, _ := e.must(0, "add", "octo/demo", "--env", "macos") // by the old name, which GitHub redirects
+	out, _ := e.must(0, "add", "octo/demo", "--env", "macos", "--allow-local-network") // by the old name, which GitHub redirects
 	if !strings.Contains(out, "renamed Octo/Demo to octo/renamed") {
 		t.Fatal(out)
 	}
@@ -238,7 +247,7 @@ func TestRenamedIntoADeletedOnesName(t *testing.T) {
 	e := newEnv(t)
 	e.gh.put(1, "o/a", private)
 	e.gh.put(2, "o/b", private)
-	e.must(0, "add", "o/a", "--env", "linux,macos")
+	e.must(0, "add", "o/a", "--env", "linux,macos", "--allow-local-network")
 	e.must(0, "add", "o/b")
 	delete(e.gh.repos, 2)
 	delete(e.gh.names, "o/b")
@@ -415,7 +424,7 @@ func TestListAndRemove(t *testing.T) {
 	if out, _ := e.must(0, "list"); !strings.Contains(out, "No repository") {
 		t.Fatal(out)
 	}
-	e.must(0, "add", "octo/demo", "--env", "linux,macos")
+	e.must(0, "add", "octo/demo", "--env", "linux,macos", "--allow-local-network")
 	e.must(0, "add", "octo/open", "--public")
 	out, _ := e.must(0, "list")
 	if !strings.Contains(out, "Octo/Demo  linux, macos  (id 10)") || !strings.Contains(out, "octo/open  linux  (id 20, public allowed)") {
@@ -476,5 +485,78 @@ func TestRunCommand(t *testing.T) {
 	d.Serve = func(context.Context) error { return errors.New("no docker") }
 	if code := Run(context.Background(), []string{"run"}, d); code != 1 || !strings.Contains(errOut.String(), "no docker") {
 		t.Fatalf("a failing run: exit %d: %s", code, errOut.String())
+	}
+}
+
+// A VM job's network can't be kept to the internet: add says what such a job
+// reaches, and serves a repository on a VM only on an explicit yes (section
+// 10).
+func TestAddVMAsksForAYes(t *testing.T) {
+	e := newEnv(t)
+	// Nobody to ask, and no flag: nothing is added, and the words are said.
+	e.noTerminal = true
+	out, errOut := e.must(1, "add", "octo/demo", "--env", "linux,macos")
+	if !strings.Contains(out, "your local network") || !strings.Contains(out, "this Mac's own services") ||
+		!strings.Contains(errOut, "--allow-local-network") {
+		t.Fatalf("stdout: %s\nstderr: %s", out, errOut)
+	}
+	if len(e.served().Repos) != 0 {
+		t.Fatal("added without a yes")
+	}
+	// Asked, and anything but yes is a no.
+	e.noTerminal = false
+	for _, no := range []string{"", "y", "no", "YES", "yes please"} {
+		e.answer = no
+		if _, errOut := e.must(1, "add", "octo/demo", "--env", "macos"); !strings.Contains(errOut, "wasn't a yes") {
+			t.Fatalf("%q: %s", no, errOut)
+		}
+	}
+	if len(e.served().Repos) != 0 {
+		t.Fatal("added without a yes")
+	}
+	// A container environment asks nothing.
+	e.asked = nil
+	e.must(0, "add", "octo/demo")
+	if len(e.asked) != 0 || e.served().Repos[0].LocalNetwork {
+		t.Fatalf("asked %v for linux, or agreed by itself", e.asked)
+	}
+	// Yes: served, and the yes is kept with the repository.
+	e.answer = "yes"
+	out, _ = e.must(0, "add", "octo/demo", "--env", "linux-vm")
+	if len(e.asked) != 1 || !strings.Contains(e.asked[0], "Octo/Demo on linux-vm") || !strings.Contains(out, "A linux-vm job runs in a VM") {
+		t.Fatalf("asked %v\n%s", e.asked, out)
+	}
+	if r := e.served().Repos[0]; !r.LocalNetwork || strings.Join(r.Envs, ",") != "linux,linux-vm" {
+		t.Fatalf("%+v", r)
+	}
+	// Given once, it isn't asked again for that repository; another one is.
+	e.asked, e.answer = nil, "no"
+	out, _ = e.must(0, "add", "octo/demo", "--env", "macos")
+	if len(e.asked) != 0 || strings.Contains(out, "your local network") {
+		t.Fatalf("asked again: %v", e.asked)
+	}
+	e.must(1, "add", "octo/open", "--public", "--env", "macos")
+	// The flag is the yes, with nobody to ask.
+	e.noTerminal = true
+	e.must(0, "add", "octo/open", "--public", "--env", "macos", "--allow-local-network")
+	if r := e.served().Repos[1]; !r.LocalNetwork {
+		t.Fatalf("%+v", r)
+	}
+	e.must(2, "add", "octo/open", "--allow-local-network=yes")
+}
+
+// A VM environment whose template isn't named is added, and add says what is
+// still to do.
+func TestAddVMWithoutTemplate(t *testing.T) {
+	e := newEnv(t)
+	out, _ := e.must(0, "add", "octo/demo", "--env", "macos", "--allow-local-network")
+	if !strings.Contains(out, "no macos template is named yet") || !strings.Contains(out, "[templates] macos") {
+		t.Fatal(out)
+	}
+	os.MkdirAll(e.dir, 0o700)
+	os.WriteFile(filepath.Join(e.dir, config.SettingsFile), []byte("format = 1\n[templates]\nmacos = \"golden\"\n"), 0o600)
+	out, _ = e.must(0, "add", "octo/demo", "--env", "macos")
+	if strings.Contains(out, "template is named yet") {
+		t.Fatal(out)
 	}
 }

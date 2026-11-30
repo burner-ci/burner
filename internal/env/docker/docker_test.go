@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/burner-ci/burner/internal/disk"
 	"github.com/burner-ci/burner/internal/env"
 )
 
@@ -47,6 +48,7 @@ type fakeDocker struct {
 	fileCode  string              // what the file holds, when set
 	streams   bool                // docker exec writes stdout and stderr at once, as the real one's two copiers do
 	next      int
+	df        string // what df -Pk / answers in a probe container
 }
 
 func newFake(t *testing.T) *fakeDocker {
@@ -121,6 +123,11 @@ func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader,
 		}
 	}
 	switch {
+	case args[0] == "run" && slices.Contains(args, "df"):
+		if !slices.Contains(args, "--rm") || args[slices.Index(args, "--network")+1] != "none" || !slices.Contains(args, holderID) {
+			f.t.Errorf("the disk probe ran as %v", args)
+		}
+		fmt.Fprint(stdout, f.df)
 	case args[0] == "image" && args[1] == "inspect" && args[len(args)-1] == HolderImage():
 		if f.holderTag != "" {
 			fmt.Fprintln(stdout, f.holderTag)
@@ -866,5 +873,40 @@ func TestDestroyAsksFirst(t *testing.T) {
 	d.Destroy(context.Background(), h, "")
 	if g.asked {
 		t.Fatal("asked someone else's container to stop")
+	}
+}
+
+// A full disk is a Ready failure in words, with its remedy, and no instance
+// is made of it (section 6).
+func TestReadyFullDisk(t *testing.T) {
+	f := newFake(t)
+	ctx := context.Background()
+	f.df = "Filesystem           1024-blocks    Used Available Capacity Mounted on\noverlay               61202244 58000000   2097152  97% /\n"
+	d := New(Options{HostAddrs: noAddrs, Docker: f, MinFree: 5 * disk.GB})
+	err := d.Ready(ctx, img)
+	var nr *env.NotReady
+	if !errors.As(err, &nr) || nr.Key != "disk" || !strings.Contains(nr.Cause, "2.0 GB left") || !strings.Contains(nr.Cause, "needs 5.0 GB") ||
+		!strings.Contains(nr.Remedy, "disk.containers") {
+		t.Fatalf("got %v (%+v)", err, nr)
+	}
+	// Room again: ready.
+	f.df = "Filesystem 1024-blocks Used Available Capacity Mounted on\noverlay 61202244 1 41943040 1% /\n"
+	if err := d.Ready(ctx, img); err != nil {
+		t.Fatal(err)
+	}
+	// An answer that can't be read isn't taken for room.
+	f.df = "df: not found\n"
+	if err := d.Ready(ctx, img); !errors.As(err, &nr) || nr.Key != "disk" {
+		t.Fatalf("got %v", err)
+	}
+	// 0 doesn't ask.
+	calls := len(f.calls)
+	if err := New(Options{HostAddrs: noAddrs, Docker: f}).Ready(ctx, img); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.calls[calls:] {
+		if c[0] == "run" {
+			t.Fatal("the disk was asked about with MinFree 0")
+		}
 	}
 }

@@ -97,8 +97,12 @@ func status(ctx context.Context, args []string, d Deps) error {
 		fmt.Fprintf(w, " The last check failed: %s.", r.CheckErr)
 	}
 	fmt.Fprintln(w)
+	var pools []string
 	for _, p := range s.Pools {
-		fmt.Fprintf(w, "Pool %s: %d of %d places taken.", p.Name, p.Used, p.Size)
+		pools = append(pools, fmt.Sprintf("%s %d of %d", p.Name, p.Used, p.Size))
+	}
+	if len(pools) > 0 {
+		fmt.Fprintf(w, "Places taken: %s.", strings.Join(pools, ", "))
 	}
 	if s.Awake {
 		fmt.Fprint(w, " The host is kept awake: a job runs.")
@@ -222,11 +226,16 @@ func envCmd(ctx context.Context, args []string, d Deps) error {
 			return err
 		}
 		for _, e := range envs {
-			built := "built"
-			if !e.Built {
-				built = "not built yet"
+			what := "a new container for each job"
+			switch {
+			case !e.Here:
+				what = "not on this machine: it needs a Mac with VMPal"
+			case e.Backend != "docker" && e.Template == "":
+				what = "no template named: config.toml, [templates] " + e.Name
+			case e.Backend != "docker":
+				what = fmt.Sprintf("a clone of the VM %q for each job", e.Template)
 			}
-			fmt.Fprintf(d.Stdout, "%-9s %-7s pool %s of %d; %s", e.Name, e.Backend, e.Pool, e.Size, built)
+			fmt.Fprintf(d.Stdout, "%-9s %-7s pool %s of %d; %s", e.Name, e.Backend, e.Pool, e.Size, what)
 			if len(e.Repos) > 0 {
 				fmt.Fprintf(d.Stdout, "; serves %s", strings.Join(e.Repos, ", "))
 			}

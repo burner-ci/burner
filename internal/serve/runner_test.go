@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -166,5 +167,147 @@ func TestBehindBoundary(t *testing.T) {
 	w.behind(now)
 	if len(att.Items()) != 1 {
 		t.Fatal("22 days")
+	}
+}
+
+// For VMs the runner is its release's file for each platform served, kept on
+// this machine: had before it is used, and the one in use stays when a newer
+// can't be had. With no container environment served, no image is asked for.
+func TestRunnerWatchTarballs(t *testing.T) {
+	rel := &fakeReleases{version: "2.338.2", published: time.Now().Add(-24 * time.Hour)}
+	att := attention.New(nil, nil)
+	dir := t.TempDir()
+	var fetched []string
+	fetchFails := false
+	w := &runnerWatch{state: filepath.Join(t.TempDir(), "runner.json"), gh: rel, reg: runner.Images{Base: "http://127.0.0.1:1"},
+		att: att, log: t.Logf, now: time.Now, noImage: true, platforms: []string{"osx-arm64", "linux-arm64"}, dir: dir,
+		ready: func(context.Context, string) error {
+			t.Error("an image was pulled with no container environment served")
+			return nil
+		},
+		fetch: func(_ context.Context, a runner.Asset, d string) (string, error) {
+			if fetchFails {
+				return "", errors.New("the download broke")
+			}
+			if d != dir || a.SHA256 != strings.Repeat("a", 64) {
+				t.Errorf("fetched %+v into %s", a, d)
+			}
+			fetched = append(fetched, a.Name)
+			p := filepath.Join(d, a.Name)
+			os.WriteFile(p, []byte("x"), 0o600)
+			return p, nil
+		}}
+	if _, err := w.tarballFor("osx-arm64"); err == nil {
+		t.Fatal("a runner before any was had")
+	}
+	img, err := w.check(context.Background())
+	if err != nil || img != "" || len(fetched) != 2 {
+		t.Fatalf("%q %v %v", img, err, fetched)
+	}
+	tb, err := w.tarballFor("osx-arm64")
+	if err != nil || tb.Version != "2.338.2" || tb.SHA256 != strings.Repeat("a", 64) || filepath.Base(tb.Path) != "actions-runner-osx-arm64-2.338.2.tar.gz" {
+		t.Fatalf("%+v %v", tb, err)
+	}
+	if st := w.status(); st.Version != "2.338.2" || st.Image != "" {
+		t.Fatalf("%+v", st)
+	}
+	// Nothing new: the files there are asked for again, which checks them.
+	if _, err := w.check(context.Background()); err != nil || len(fetched) != 4 {
+		t.Fatalf("%v %v", err, fetched)
+	}
+	// A newer release whose file can't be had: the one in use stays.
+	rel.mu.Lock()
+	rel.version = "2.339.0"
+	rel.mu.Unlock()
+	fetchFails = true
+	if _, err := w.check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if tb, _ := w.tarballFor("linux-arm64"); tb.Version != "2.338.2" {
+		t.Fatalf("a runner that couldn't be had replaced the one in use: %+v", tb)
+	}
+	if st := w.status(); st.Version != "2.338.2" || !strings.Contains(st.CheckErr, "the download broke") {
+		t.Fatalf("%+v", st)
+	}
+	// Had: used from the next job. The earlier release's file stays while
+	// burner serves (a clone may be copying it), and goes at the next start.
+	fetchFails = false
+	if _, err := w.check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if tb, _ := w.tarballFor("osx-arm64"); tb.Version != "2.339.0" {
+		t.Fatalf("%+v", tb)
+	}
+	old := filepath.Join(dir, "actions-runner-osx-arm64-2.338.2.tar.gz")
+	if _, err := os.Stat(old); err != nil {
+		t.Fatal("the earlier release's file went while burner served")
+	}
+	again := &runnerWatch{state: w.state, gh: rel, att: att, log: t.Logf, now: time.Now, noImage: true, platforms: w.platforms, dir: dir, fetch: w.fetch}
+	if _, err := again.check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); err == nil {
+		t.Fatal("the earlier release's file was kept at the next start")
+	}
+	if tb, err := again.tarballFor("osx-arm64"); err != nil || tb.Version != "2.339.0" {
+		t.Fatalf("%+v %v", tb, err)
+	}
+	// What the last burner kept is what env check copies in with no burner
+	// running.
+	last := lastTarballs(w.st.Tarballs)
+	if tb, err := last.tarballFor("osx-arm64"); err != nil || tb.Version != "2.339.0" {
+		t.Fatalf("%+v %v", tb, err)
+	}
+	if _, err := last.tarballFor("linux-x64"); err == nil {
+		t.Fatal("a platform never fetched has a runner")
+	}
+}
+
+// One form that can't be had holds no other back: with the VM's file not to
+// be had, the image is, and container jobs run; and the other way round.
+func TestRunnerFormsAreHadApart(t *testing.T) {
+	rel := &fakeReleases{version: "2.338.2", published: time.Now().Add(-24 * time.Hour)}
+	reg := registry(t)
+	dir := t.TempDir()
+	fetchFails, pullFails := true, false
+	w := &runnerWatch{state: filepath.Join(t.TempDir(), "runner.json"), gh: rel, reg: runner.Images{Base: reg.URL},
+		att: attention.New(nil, nil), log: t.Logf, now: time.Now, platforms: []string{"osx-arm64"}, dir: dir,
+		ready: func(context.Context, string) error {
+			if pullFails {
+				return errors.New("the registry refuses")
+			}
+			return nil
+		},
+		fetch: func(_ context.Context, a runner.Asset, d string) (string, error) {
+			if fetchFails {
+				return "", errors.New("the download broke")
+			}
+			p := filepath.Join(d, a.Name)
+			os.WriteFile(p, []byte("x"), 0o600)
+			return p, nil
+		}}
+	// A first start: the image is had, the file isn't.
+	img, err := w.check(context.Background())
+	if err != nil || !strings.Contains(img, ":2.338.2@sha256:") {
+		t.Fatalf("a download that failed kept the image back: %q %v", img, err)
+	}
+	if _, err := w.tarballFor("osx-arm64"); err == nil || !strings.Contains(err.Error(), "the download broke") {
+		t.Fatalf("got %v", err)
+	}
+	if st := w.status(); st.Version != "2.338.2" || !strings.Contains(st.CheckErr, "the download broke") {
+		t.Fatalf("%+v", st)
+	}
+	// The other way: a newer release whose image can't be pulled, and whose
+	// file can be had.
+	fetchFails, pullFails = false, true
+	rel.mu.Lock()
+	rel.version = "2.339.0"
+	rel.mu.Unlock()
+	img2, err := w.check(context.Background())
+	if err != nil || img2 != img {
+		t.Fatalf("%q %v", img2, err)
+	}
+	if tb, err := w.tarballFor("osx-arm64"); err != nil || tb.Version != "2.339.0" {
+		t.Fatalf("an image that couldn't be pulled kept the VM's runner back: %+v %v", tb, err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/burner-ci/burner/internal/config"
 	"github.com/burner-ci/burner/internal/engine"
 	"github.com/burner-ci/burner/internal/env/docker"
+	"github.com/burner-ci/burner/internal/env/vmpal"
 	"github.com/burner-ci/burner/internal/forge"
 	"github.com/burner-ci/burner/internal/forge/github"
 	"github.com/burner-ci/burner/internal/fsys"
@@ -110,8 +112,10 @@ func (f *frontDesk) EnvCheck(ctx context.Context) []api.Check {
 	if s := f.get(); s != nil {
 		return s.EnvCheck(ctx)
 	}
+	// While burner starts, its ledger is being recovered: no clone is made.
 	return append([]api.Check{{Name: "burner run", OK: true, Detail: "starting"}},
-		EnvCheck(ctx, docker.New(docker.Options{}), LastRunner(f.stateDir))...)
+		EnvCheck(ctx, CheckWith{Docker: docker.New(docker.Options{}), Template: LastRunner(f.stateDir), Settings: f.settings,
+			Served: f.served, VMPal: VMCLI(), Runners: LastTarballs(f.stateDir)})...)
 }
 
 func (f *frontDesk) Doctor(ctx context.Context) []api.Check {
@@ -139,6 +143,12 @@ type service struct {
 	configDir string
 	stateDir  string
 	ident     Identity
+	vcli      vmpal.CLI
+	settlers  ledger.Settlers
+	// run ends when burner stops; checks counts the env checks under way,
+	// which burner waits for before it goes: each has a clone to delete.
+	run    context.Context
+	checks sync.WaitGroup
 }
 
 func (s *service) Stop(mode string) error {
@@ -152,8 +162,7 @@ func (s *service) Status() api.Status {
 	st.Awake, _ = s.keeper.Held()
 	st.Attempts, _ = s.l.Attempts()
 	st.History, _, _ = s.l.History(10)
-	used, _ := s.l.PoolUsage("containers")
-	st.Pools = []api.Pool{{Name: "containers", Size: s.settings.Pools.Size(config.EnvLinux), Used: used}}
+	st.Pools = pools(s.settings, s.served, s.l.PoolUsage)
 	return st
 }
 
@@ -162,7 +171,17 @@ func (s *service) Follow() (<-chan string, func()) { return s.book.Follow() }
 func (s *service) Envs() []api.Env                 { return Envs(s.settings, s.served) }
 
 func (s *service) EnvCheck(ctx context.Context) []api.Check {
-	return EnvCheck(ctx, s.d, s.eng.Template())
+	// Cut short when burner stops, and waited for: its clone is deleted
+	// before burner goes, not left to the next start.
+	s.checks.Add(1)
+	defer s.checks.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if s.run != nil {
+		defer context.AfterFunc(s.run, cancel)()
+	}
+	return EnvCheck(ctx, CheckWith{Docker: s.d, Template: cmpOr(s.eng.Template(config.EnvLinux), LastRunner(s.stateDir)),
+		Settings: s.settings, Served: s.served, VMPal: s.vcli, Runners: s.runners, Ledger: s.l, Settlers: s.settlers})
 }
 
 func (s *service) Doctor(ctx context.Context) []api.Check {
@@ -194,17 +213,63 @@ func Envs(settings *config.Settings, served *config.Served) []api.Env {
 		}
 		return out
 	}
-	return []api.Env{
-		{Name: config.EnvLinux, Backend: "docker", Pool: "containers", Size: settings.Pools.Size(config.EnvLinux), Built: true, Repos: repos(config.EnvLinux)},
-		{Name: "linux-vm", Backend: "vmpal", Pool: "linux-vm", Size: settings.Pools.Size("linux-vm"), Repos: repos("linux-vm")},
-		{Name: config.EnvMacOS, Backend: "vmpal", Pool: "macos", Size: settings.Pools.Size(config.EnvMacOS), Repos: repos(config.EnvMacOS)},
+	out := []api.Env{{Name: config.EnvLinux, Backend: "docker", Pool: "containers", Size: settings.Pools.Size(config.EnvLinux),
+		Built: true, Here: true, Repos: repos(config.EnvLinux)}}
+	for _, k := range VMKinds {
+		out = append(out, api.Env{Name: k, Backend: vmpal.Backend, Pool: config.PoolOf(k), Size: settings.Pools.Size(k), Built: true,
+			Here: runtime.GOOS == "darwin", Template: settings.Templates.Name(k), Repos: repos(k)})
 	}
+	return out
+}
+
+// pools are the pools status shows: the containers', and each VM kind's that
+// is served or holds something.
+func pools(settings *config.Settings, served *config.Served, usage func(string) (int, error)) []api.Pool {
+	var out []api.Pool
+	for _, e := range config.Envs {
+		used, _ := usage(config.PoolOf(e))
+		inUse := e == config.EnvLinux || used > 0
+		for _, r := range served.Repos {
+			inUse = inUse || slices.Contains(r.Envs, e)
+		}
+		if inUse {
+			out = append(out, api.Pool{Name: config.PoolOf(e), Size: settings.Pools.Size(e), Used: used})
+		}
+	}
+	return out
+}
+
+// CheckWith is what env check looks with.
+type CheckWith struct {
+	Docker   *docker.Docker
+	Template string // the runner image; empty: none is known
+	Settings *config.Settings
+	Served   *config.Served
+	VMPal    vmpal.CLI // nil: no vmpal command here
+	// Runners gives the runner to copy into a clone; nil: none is known.
+	Runners Tarballs
+	// Ledger and Settlers are for the checks made in a clone, which is an
+	// attempt like a job's; with a nil Ledger no clone is made.
+	Ledger   *ledger.Ledger
+	Settlers ledger.Settlers
 }
 
 // EnvCheck says whether each environment can take a job now: for linux,
 // Docker answering and the runner image there (template; empty: asked of
 // GitHub and the registry now).
-func EnvCheck(ctx context.Context, d *docker.Docker, template string) []api.Check {
+func EnvCheck(ctx context.Context, w CheckWith) []api.Check {
+	out := linuxCheck(ctx, w.Docker, w.Template)
+	for _, k := range VMKinds {
+		served := false
+		for _, r := range w.Served.Repos {
+			served = served || slices.Contains(r.Envs, k)
+		}
+		out = append(out, vmChecks(ctx, k, w.Settings, w.VMPal, w.Runners, w.Ledger, w.Settlers, served)...)
+	}
+	return out
+}
+
+func linuxCheck(ctx context.Context, d *docker.Docker, template string) []api.Check {
 	var out []api.Check
 	p, err := tools.Find("docker")
 	if err != nil {
@@ -226,10 +291,8 @@ func EnvCheck(ctx context.Context, d *docker.Docker, template string) []api.Chec
 		out = append(out, api.Check{Name: "linux", Detail: fmt.Sprintf("can't take a job: %v (docker at %s)", err, p)})
 	} else {
 		out = append(out, api.Check{Name: "linux", OK: true, Detail: fmt.Sprintf("ready: Docker answers (%s), the runner image %s is here, "+
-			"and so is the network rule's holder", p, template)})
+			"so is the network rule's holder, and Docker's disk has room", p, template)})
 	}
-	// Not built: said, not counted as wrong.
-	out = append(out, api.Check{Name: "linux-vm", OK: true, Detail: "not built yet"}, api.Check{Name: "macos", OK: true, Detail: "not built yet"})
 	return out
 }
 
@@ -283,6 +346,25 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 			add("docker", true, "found at %s, server %s", p, strings.TrimSpace(string(v)))
 		}
 	}
+	if runtime.GOOS == "darwin" {
+		// VMPal, for VM jobs: where its command is, and whether it answers.
+		// It lists the VMs to find burner's templates by name; no other VM
+		// is named here or touched.
+		p, err := tools.Find("vmpal")
+		switch {
+		case err != nil:
+			add("vmpal", true, "not installed: VM jobs (linux-vm, macos) need VMPal and its vmpal command")
+		default:
+			v := vmpal.New(vmpal.Options{CLI: vmpal.Command{Path: p}})
+			vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := v.Answers(vctx); err != nil {
+				add("vmpal", false, "found at %s, and VMPal doesn't answer: %v", p, err)
+			} else {
+				add("vmpal", true, "found at %s, and VMPal answers", p)
+			}
+			cancel()
+		}
+	}
 	add("awake", true, "while a job runs, burner holds off %s", awake.Holds())
 	if _, err := os.Stat(filepath.Join(stateDir, "ledger.json")); errors.Is(err, os.ErrNotExist) {
 		add("state", true, "%s: no ledger yet (burner run makes it)", stateDir)
@@ -310,7 +392,23 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 		add("config", false, "%v", err)
 		return out
 	}
-	add("config", true, "%d repos served; pools: containers %d", len(served.Repos), settings.Pools.Size(config.EnvLinux))
+	words := fmt.Sprintf("%d repos served; pools: containers %d", len(served.Repos), settings.Pools.Size(config.EnvLinux))
+	for _, k := range VMKinds {
+		if t := settings.Templates.Name(k); t != "" {
+			words += fmt.Sprintf(", %s %d (template %q)", k, settings.Pools.Size(k), t)
+		}
+	}
+	add("config", true, "%s", words)
+	for _, r := range served.Repos {
+		for _, e := range r.Envs {
+			switch {
+			case config.IsVM(e) && settings.Templates.Name(e) == "":
+				add("repo "+r.Name+" "+e, false, "served on %s, and no %s template is named in config.toml ([templates] %s = \"…\"): its jobs wait", e, e, e)
+			case config.IsVM(e) && !r.LocalNetwork:
+				add("repo "+r.Name+" "+e, false, "its %s jobs aren't served: what a VM job can reach wasn't agreed to (burner add %s --env %s asks)", e, r.Name, e)
+			}
+		}
+	}
 	if tok == "" {
 		return out
 	}

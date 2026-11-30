@@ -85,7 +85,7 @@ func TestCommandsWithABurner(t *testing.T) {
 	if code := Run(context.Background(), []string{"status"}, d); code != 0 {
 		t.Fatal(code)
 	}
-	for _, want := range []string{"process 99", "Runner 2.338.2", "1 of 2 places", "kept awake", "octo/demo, scale set burner-linux-m1: watched",
+	for _, want := range []string{"process 99", "Runner 2.338.2", "Places taken: containers 1 of 2.", "kept awake", "octo/demo, scale set burner-linux-m1: watched",
 		"burner-linux-abcdefghij", "Needs you:", "remedy: burner token set", "Last finished:"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("status lacks %q:\n%s", want, out)

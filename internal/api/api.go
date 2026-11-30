@@ -75,12 +75,16 @@ type Pool struct {
 
 // Env is an environment of this machine.
 type Env struct {
-	Name    string   `json:"name"`
-	Backend string   `json:"backend"`
-	Pool    string   `json:"pool"`
-	Size    int      `json:"size"`
-	Built   bool     `json:"built"`
-	Repos   []string `json:"repos,omitempty"`
+	Name    string `json:"name"`
+	Backend string `json:"backend"`
+	Pool    string `json:"pool"`
+	Size    int    `json:"size"`
+	Built   bool   `json:"built"`
+	// Here: this machine can run it (a VM environment needs a Mac).
+	Here bool `json:"here"`
+	// Template is the VM a VM environment clones, as config.toml names it.
+	Template string   `json:"template,omitempty"`
+	Repos    []string `json:"repos,omitempty"`
 }
 
 // Check is one thing env check or doctor looked at.

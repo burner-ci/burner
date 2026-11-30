@@ -1490,3 +1490,153 @@ func TestForgeOutcomeWithLineWritten(t *testing.T) {
 		t.Fatalf("%+v", h)
 	}
 }
+
+// awakeClock is a machine's awake clock: it advances only when told, however
+// far the wall clock went (the machine slept).
+type awakeClock struct {
+	d    time.Duration
+	boot string
+}
+
+func (c *awakeClock) read() (time.Duration, string, bool) { return c.d, c.boot, true }
+
+// Time the machine slept doesn't count toward a create's timeout (section 12,
+// step 6): a pending instance that isn't found is taken to be absent only
+// once the machine was awake for the whole timeout since Begin.
+func TestCreateTimeoutDoesntCountSleep(t *testing.T) {
+	w := newWorld(t)
+	ac := &awakeClock{d: time.Hour, boot: "boot-1"}
+	o := w.opts(ownerA, nil)
+	o.Awake = ac.read
+	la, err := Open(w.dir, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := la.Begin(spec, 1)
+	if a.Boot != "boot-1" || a.BeganAwake != int64(time.Hour) {
+		t.Fatalf("the awake clock wasn't noted at Begin: %+v", a)
+	}
+	// One minute awake, then the Mac sleeps half an hour through the clone.
+	ac.d += time.Minute
+	w.clock.advance(31 * time.Minute)
+	done, err := la.Settle(ctx, a.ID, "the create's answer was lost", w.settlers())
+	var wait *waitError
+	if done || !errors.As(err, &wait) {
+		t.Fatalf("a create slept through was taken for absent: done %v, %v", done, err)
+	}
+	if got := mustOne(t, la); got.Instance != InstancePending {
+		t.Fatalf("instance %s", got.Instance)
+	}
+	if left := wait.until.Sub(w.clock.now()); left != DefaultCreateTimeout-time.Minute {
+		t.Fatalf("asked again in %v, not what is left of the timeout awake", left)
+	}
+	// The clone lands after the wake: it is found, and destroyed.
+	w.b.Create(a.Handle)
+	ac.d += time.Minute
+	w.clock.advance(time.Minute)
+	w.recoverAll(ctx, la)
+	w.clean(la)
+	if len(w.b.destroys) != 1 {
+		t.Fatal("the instance that landed after the sleep wasn't destroyed")
+	}
+}
+
+// Awake for the whole timeout, absent is final; and after a restart of the
+// machine, or without the clock, the wall clock counts as before.
+func TestCreateTimeoutAwake(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		awake, wall   time.Duration
+		reboot, final bool
+	}{
+		{"awake the whole timeout", DefaultCreateTimeout, DefaultCreateTimeout, false, true},
+		{"awake a second short of it", DefaultCreateTimeout - time.Second, time.Hour, false, false},
+		{"restarted, the wall clock short of it", 0, DefaultCreateTimeout - time.Second, true, false},
+		{"restarted, the wall clock past it", 0, DefaultCreateTimeout, true, true},
+		// A clock that claims more awake time than passed isn't believed.
+		{"awake longer than time passed", time.Hour, time.Minute, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			ac := &awakeClock{d: time.Hour, boot: "boot-1"}
+			o := w.opts(ownerA, nil)
+			o.Awake = ac.read
+			la, err := Open(w.dir, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, _ := la.Begin(spec, 1)
+			ac.d += tc.awake
+			if tc.reboot {
+				// Another boot's clock says nothing of this attempt's time,
+				// whatever it reads: a minute more than at Begin, here.
+				ac.d, ac.boot = time.Hour+time.Minute, "boot-2"
+			}
+			w.clock.advance(tc.wall)
+			done, err := la.Settle(ctx, a.ID, "lost", w.settlers())
+			if done != tc.final {
+				t.Fatalf("done %v, want %v (%v)", done, tc.final, err)
+			}
+		})
+	}
+}
+
+// The register timeout counts awake time too.
+func TestRegisterTimeoutDoesntCountSleep(t *testing.T) {
+	w := newWorld(t)
+	ac := &awakeClock{d: time.Hour, boot: "boot-1"}
+	o := w.opts(ownerA, nil)
+	o.Awake = ac.read
+	la, err := Open(w.dir, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.lifecycle(ctx, la, 4); err != nil { // runner requested
+		t.Fatal(err)
+	}
+	a := mustOne(t, la)
+	if a.RequestedAwake == 0 {
+		t.Fatalf("the awake clock wasn't noted when the runner was asked for: %+v", a)
+	}
+	ac.d += 10 * time.Second
+	w.clock.advance(time.Hour) // asleep
+	la.Settle(ctx, a.ID, "lost", w.settlers())
+	if got := mustOne(t, la); got.Runner != RunnerPending {
+		t.Fatalf("a registration slept through was taken for absent: %+v", got)
+	}
+	ac.d += DefaultRegisterTimeout
+	w.clock.advance(DefaultRegisterTimeout)
+	w.recoverAll(ctx, la)
+	w.clean(la)
+}
+
+// A lookup asked before the awake deadline and answered after it is not
+// final: both clocks are read before the lookup.
+func TestLookupStraddlingTheAwakeDeadline(t *testing.T) {
+	w := newWorld(t)
+	ac := &awakeClock{d: time.Hour, boot: "boot-1"}
+	o := w.opts(ownerA, nil)
+	o.Awake = ac.read
+	la, err := Open(w.dir, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := la.Begin(spec, 1)
+	// Asleep for an hour; awake a second short of the timeout when asked.
+	ac.d += DefaultCreateTimeout - time.Second
+	w.clock.advance(time.Hour)
+	w.b.onFind = func() { ac.d += time.Minute; w.clock.advance(time.Minute) } // the answer comes after the deadline
+	done, _ := la.Settle(ctx, a.ID, "lost", w.settlers())
+	w.b.onFind = nil
+	if done || mustOne(t, la).Instance != InstancePending {
+		t.Fatal("a lookup asked before the awake deadline was taken as final")
+	}
+	w.b.Create(a.Handle) // it landed meanwhile
+	ac.d += time.Minute
+	w.clock.advance(time.Minute)
+	w.recoverAll(ctx, la)
+	w.clean(la)
+	if len(w.b.destroys) != 1 {
+		t.Fatal("the late instance wasn't destroyed")
+	}
+}

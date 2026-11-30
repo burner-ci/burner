@@ -250,7 +250,7 @@ func (l *Ledger) settleInstance(ctx context.Context, a Attempt, s Settlers) erro
 		return fmt.Errorf("instance %s: backend %s: %w", a.Handle, a.Backend, err)
 	}
 	if a.Instance == InstancePending {
-		asked := l.now() // a "not found" says nothing of what landed after it was asked
+		asked := l.moment() // a "not found" says nothing of what landed after it was asked
 		exists, err := inst.Find(ctx, a.Handle)
 		if err != nil {
 			return fmt.Errorf("instance %s: looking for it: %w", a.Handle, err)
@@ -260,8 +260,8 @@ func (l *Ledger) settleInstance(ctx context.Context, a Attempt, s Settlers) erro
 			// answer that was lost while the backend went on). Absent is final
 			// only when the lookup was asked once a create begun at Begin could
 			// no longer be running.
-			if until := a.Began.Add(l.createTimeout); asked.Before(until) {
-				return &waitError{what: "instance " + a.Handle, until: until}
+			if left := l.left(l.createTimeout, a.Began, a.BeganAwake, a.Boot, asked); left > 0 {
+				return &waitError{what: "instance " + a.Handle, until: asked.wall.Add(left)}
 			}
 			return store(l.struck(a.ID, func(x *Attempt) { x.Instance = InstanceGone }))
 		}
@@ -282,14 +282,14 @@ func (l *Ledger) settleRunner(ctx context.Context, a Attempt, s Settlers) error 
 	}
 	id := a.RunnerID
 	if a.Runner == RunnerPending {
-		asked := l.now()
+		asked := l.moment()
 		rid, found, err := r.FindRunner(ctx, a.Repo, a.RunnerName)
 		if err != nil {
 			return fmt.Errorf("runner %s: looking for it: %w", a.RunnerName, err)
 		}
 		if !found {
-			if until := a.Requested.Add(l.registerTimeout); asked.Before(until) {
-				return &waitError{what: "runner " + a.RunnerName, until: until}
+			if left := l.left(l.registerTimeout, a.Requested, a.RequestedAwake, a.Boot, asked); left > 0 {
+				return &waitError{what: "runner " + a.RunnerName, until: asked.wall.Add(left)}
 			}
 			return store(l.struck(a.ID, func(x *Attempt) { x.Runner = RunnerGone }))
 		}

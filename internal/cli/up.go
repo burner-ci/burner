@@ -41,6 +41,9 @@ type Host struct {
 	// Forget removes what burner registered with GitHub for this machine (its
 	// scale sets), once the service is gone; it says what it removed.
 	Forget func(ctx context.Context) ([]string, error)
+	// Kept says what down leaves on this machine as a cache, each with its
+	// size and the command that removes it.
+	Kept func(ctx context.Context) []string
 }
 
 func (h Host) poll() time.Duration {
@@ -312,17 +315,26 @@ func down(ctx context.Context, args []string, d Deps) error {
 }
 
 // forget removes what burner registered with GitHub for this machine: with
-// no burner running, nothing listens on it.
+// no burner running, nothing listens on it. It then says what down keeps on
+// this machine, and how to remove it.
 func forget(ctx context.Context, d Deps) {
-	if d.Host.Forget == nil {
+	if d.Host.Forget != nil {
+		gone, err := d.Host.Forget(ctx)
+		for _, g := range gone {
+			fmt.Fprintf(d.Stdout, "Removed from GitHub: %s.\n", g)
+		}
+		if err != nil {
+			fmt.Fprintf(d.Stdout, "Not removed from GitHub: %v (burner up uses it again; it takes no job meanwhile).\n", err)
+		}
+	}
+	if d.Host.Kept == nil {
 		return
 	}
-	gone, err := d.Host.Forget(ctx)
-	for _, g := range gone {
-		fmt.Fprintf(d.Stdout, "Removed from GitHub: %s.\n", g)
-	}
-	if err != nil {
-		fmt.Fprintf(d.Stdout, "Not removed from GitHub: %v (burner up uses it again; it takes no job meanwhile).\n", err)
+	if kept := d.Host.Kept(ctx); len(kept) > 0 {
+		fmt.Fprintln(d.Stdout, "Kept on this machine, so the next burner up doesn't fetch them again:")
+		for _, k := range kept {
+			fmt.Fprintf(d.Stdout, "  %s\n", k)
+		}
 	}
 }
 

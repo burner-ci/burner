@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/burner-ci/burner/internal/fsys"
+	"github.com/burner-ci/burner/internal/proc"
 )
 
 var (
@@ -54,6 +55,12 @@ type Options struct {
 	// RegisterTimeout is the same for asking the forge for a runner, counted
 	// from RunnerRequested.
 	RegisterTimeout time.Duration
+	// Awake is the clock both timeouts count on: how long the machine has
+	// been awake since it booted, and that boot's name (proc.Awake). The time
+	// a Mac spent asleep then doesn't count: a create it slept through is
+	// still under way when it wakes. Nil with Now nil is the real one; nil
+	// with a Now given counts on Now alone.
+	Awake func() (d time.Duration, boot string, ok bool)
 }
 
 const (
@@ -67,7 +74,10 @@ type Ledger struct {
 	fs   fsys.FS
 	self Owner
 	now  func() time.Time
-	jmax int
+	// awake is the clock the create and register timeouts count on; nil
+	// counts on now.
+	awake func() (time.Duration, string, bool)
+	jmax  int
 
 	createTimeout, registerTimeout time.Duration
 
@@ -159,6 +169,9 @@ func newLedger(dir string, o Options) (*Ledger, error) {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+		if o.Awake == nil {
+			o.Awake = proc.Awake
+		}
 	}
 	if o.JournalMax <= 0 {
 		o.JournalMax = 500
@@ -172,8 +185,50 @@ func newLedger(dir string, o Options) (*Ledger, error) {
 	if !o.Self.valid() {
 		return nil, fmt.Errorf("ledger: invalid owner %+v", o.Self)
 	}
-	return &Ledger{dir: dir, fs: o.FS, self: o.Self, now: o.Now, jmax: o.JournalMax,
+	return &Ledger{dir: dir, fs: o.FS, self: o.Self, now: o.Now, awake: o.Awake, jmax: o.JournalMax,
 		createTimeout: o.CreateTimeout, registerTimeout: o.RegisterTimeout}, nil
+}
+
+// awakeNow is the awake clock's reading and its boot, or zeros without one.
+func (l *Ledger) awakeNow() (int64, string) {
+	if l.awake == nil {
+		return 0, ""
+	}
+	d, boot, ok := l.awake()
+	if !ok || boot == "" || d <= 0 {
+		return 0, ""
+	}
+	return int64(d), boot
+}
+
+// moment is both clocks, read together: before a lookup, since a "not found"
+// says nothing of what landed after it was asked.
+type moment struct {
+	wall  time.Time
+	awake int64
+	boot  string
+}
+
+func (l *Ledger) moment() moment {
+	m := moment{wall: l.now()}
+	m.awake, m.boot = l.awakeNow()
+	return m
+}
+
+// left is how much of a timeout that began at wall (at on the awake clock of
+// boot, when known) was still to run at the moment asked. It counts the time
+// the machine was awake: a create begun before a sleep had only the time
+// before and after it to finish. Without that clock, or once the machine has
+// restarted (nothing begun before a restart still runs, and the wall clock
+// never counts less than the awake one), it counts on the wall clock.
+func (l *Ledger) left(timeout time.Duration, wall time.Time, at int64, boot string, asked moment) time.Duration {
+	elapsed := asked.wall.Sub(wall)
+	if at > 0 && boot != "" && asked.boot == boot {
+		if e := time.Duration(asked.awake - at); e >= 0 && e < elapsed {
+			elapsed = e
+		}
+	}
+	return timeout - elapsed
 }
 
 // Init makes an empty ledger in dir if there is none, and otherwise checks that
@@ -355,6 +410,7 @@ func (l *Ledger) Begin(s Spec, poolSize int) (Attempt, error) {
 		Handle: handle, Instance: InstancePending, Runner: RunnerNone, Phase: PhaseStarting,
 		Owner: l.self, Began: now, Updated: now,
 	}
+	a.BeganAwake, a.Boot = l.awakeNow()
 	if err := a.check(); err != nil {
 		return Attempt{}, fmt.Errorf("ledger: invalid spec: %w", err)
 	}
@@ -498,6 +554,11 @@ func (l *Ledger) RunnerRequested(id, name string) (Attempt, error) {
 			return fmt.Errorf("%w: runner is %s", ErrStep, a.Runner)
 		}
 		a.Runner, a.RunnerName, a.Requested = RunnerPending, name, l.now().UTC()
+		// On the attempt's own boot only: after a restart of the machine
+		// the two readings wouldn't compare.
+		if at, boot := l.awakeNow(); boot != "" && boot == a.Boot {
+			a.RequestedAwake = at
+		}
 		return nil
 	})
 }

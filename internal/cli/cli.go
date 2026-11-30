@@ -40,12 +40,17 @@ type Deps struct {
 	// Tokens keeps burner's token; ReadSecret reads one, without echo.
 	Tokens     Tokens
 	ReadSecret func(prompt io.Writer) (string, error)
+	// Ask asks the person at the terminal a question and returns the line
+	// they typed; ok is false when there is nobody to ask (no terminal).
+	Ask func(question string) (answer string, ok bool)
 }
 
 const usage = `burner: self-hosted CI runners that are used once.
 
-  burner add [owner/name] [--env linux,linux-vm,macos] [--public]
-      serve a repository here (default: the checkout you're in, on linux)
+  burner add [owner/name] [--env linux,linux-vm,macos] [--public] [--allow-local-network]
+      serve a repository here (default: the checkout you're in, on linux);
+      for a VM environment (linux-vm, macos) it says what a VM job can reach
+      and asks for a yes, which --allow-local-network gives beforehand
   burner remove [owner/name | --id N]
       stop serving it (default: the checkout you're in; --id: the entry with that
       repository ID, as burner list shows it, without asking GitHub)
@@ -59,7 +64,7 @@ const usage = `burner: self-hosted CI runners that are used once.
       stop the service and remove it: the jobs under way end, or with --wait
       burner takes no new job and stops once they have ended
   burner run
-      serve their jobs, in the foreground, until Ctrl-C (linux only, for now)
+      serve their jobs, in the foreground, until Ctrl-C
   burner status
       what burner does here: jobs under way, what needs you, the last jobs
   burner logs [-f] [-n N]
@@ -67,7 +72,7 @@ const usage = `burner: self-hosted CI runners that are used once.
   burner env list | check
       the environments here, and whether each can take a job
   burner doctor
-      checks burner's sign-in, gh, Docker, its files and each repo served
+      checks burner's sign-in, gh, Docker, VMPal, its files and each repo served
   burner token set | remove
       keep a fine-grained GitHub token for burner, read from standard input
       (used before gh's; gh's is used when none is set)
@@ -143,6 +148,8 @@ type parsed struct {
 	envs   []string
 	public bool
 	id     int64
+	// localNetwork is the yes to what a VM job can reach.
+	localNetwork bool
 }
 
 // parse reads [owner/name] and the flags given, in any order. A flag is
@@ -172,6 +179,11 @@ func parse(args []string, allowed ...string) (parsed, error) {
 				return p, &usageError{"--public takes no value"}
 			}
 			p.public = true
+		case "allow-local-network":
+			if hasVal {
+				return p, &usageError{"--allow-local-network takes no value"}
+			}
+			p.localNetwork = true
 		case "id":
 			if !hasVal {
 				if i+1 >= len(args) {
@@ -261,7 +273,7 @@ func load(d Deps) (*config.Served, error) {
 }
 
 func add(ctx context.Context, args []string, d Deps) error {
-	p, err := parse(args, "env", "public")
+	p, err := parse(args, "env", "public", "allow-local-network")
 	if err != nil {
 		return err
 	}
@@ -296,12 +308,39 @@ func add(ctx context.Context, args []string, d Deps) error {
 		return err
 	}
 	optIn := p.public
+	agreed := p.localNetwork
 	if i := served.FindID("github", info.ID); i >= 0 {
 		optIn = optIn || served.Repos[i].Public // an opt-in, once given, stays
+		agreed = agreed || served.Repos[i].LocalNetwork
 	}
 	notes, err := policy.Admit(info, optIn)
 	if err != nil {
 		return err
+	}
+	// A VM job's network can't be kept to the internet (section 10): said,
+	// and served only on an explicit yes, given here or once before.
+	var vms []string
+	for _, e := range p.envs {
+		if config.IsVM(e) {
+			vms = append(vms, e)
+		}
+	}
+	if len(vms) > 0 && !agreed {
+		fmt.Fprint(d.Stdout, vmNetwork(info.Repo.String(), vms))
+		if d.Ask == nil {
+			return errors.New("nothing was added: say yes to that with --allow-local-network")
+		}
+		answer, ok := d.Ask(fmt.Sprintf("Serve %s on %s so? Type yes: ", info.Repo, strings.Join(vms, " and ")))
+		if !ok {
+			return errors.New("nothing was added: there is nobody to ask here; say yes to that with --allow-local-network")
+		}
+		if strings.TrimSpace(answer) != "yes" {
+			return errors.New("nothing was added: that wasn't a yes")
+		}
+		agreed = true
+	}
+	if len(vms) == 0 {
+		agreed = false // nothing to agree to: a later add of a VM environment asks
 	}
 	var envs []string
 	var oldName string
@@ -333,6 +372,7 @@ func add(ctx context.Context, args []string, d Deps) error {
 		}
 		slices.SortFunc(r.Envs, func(a, b string) int { return slices.Index(config.Envs, a) - slices.Index(config.Envs, b) })
 		r.Public = r.Public || p.public
+		r.LocalNetwork = r.LocalNetwork || agreed
 		envs = r.Envs
 		return nil
 	})
@@ -354,8 +394,32 @@ func add(ctx context.Context, args []string, d Deps) error {
 	for _, n := range notes {
 		fmt.Fprintf(d.Stdout, "Note: %s\n", n)
 	}
+	if settings, err := config.LoadSettings(d.FS, d.ConfigDir); err == nil {
+		for _, e := range vms {
+			if settings.Templates.Name(e) == "" {
+				fmt.Fprintf(d.Stdout, "Note: no %s template is named yet: its jobs wait until config.toml names the VM to clone ([templates] %s = \"…\"); "+
+					"burner env check then checks it.\n", e, e)
+			}
+		}
+	}
 	fmt.Fprintln(d.Stdout, "Its jobs run once burner is up here: burner up installs the service; burner run serves in the foreground.")
 	return nil
+}
+
+// vmNetwork says what a job in a VM can reach, before the yes that serves a
+// repository on one. Found from inside real jobs in both kinds of VM
+// (section 10).
+func vmNetwork(repo string, envs []string) string {
+	return fmt.Sprintf(`A %s job runs in a VM, and burner can't keep a VM job to the internet as it does a container job:
+VMPal gives a VM the internet through this Mac, with no setting that refuses the rest.
+From inside its VM, a job of %s reaches:
+  - the internet;
+  - this Mac's own services that listen on more than localhost (a dev server on all addresses, file or screen sharing);
+  - your local network: the router, and the other machines on it.
+It doesn't reach this Mac's services that listen on localhost only, nor the other VMs (VMPal keeps them apart), and
+nothing of the Mac's is shared with its VM (no folders, no clipboard, no forwarded ports).
+Whoever can push to %s, or have a pull request run there, can run such a job.
+`, strings.Join(envs, " or "), repo, repo)
 }
 
 // nameTaken refuses a name served here for one repository that GitHub now gives

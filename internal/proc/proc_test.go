@@ -45,3 +45,24 @@ func TestEndedProcess(t *testing.T) {
 }
 
 func sleepBriefly() { time.Sleep(10 * time.Millisecond) }
+
+// The awake clock goes forward, names its boot, and never runs ahead of the
+// wall clock: asleep or not, a machine isn't awake longer than time passed.
+func TestAwake(t *testing.T) {
+	d1, boot, ok := Awake()
+	if !ok {
+		t.Skip("no awake clock on this system")
+	}
+	if boot == "" || d1 <= 0 {
+		t.Fatalf("awake %v, boot %q", d1, boot)
+	}
+	t0 := time.Now()
+	time.Sleep(30 * time.Millisecond)
+	d2, boot2, _ := Awake()
+	if boot2 != boot {
+		t.Fatalf("the boot changed: %q, %q", boot, boot2)
+	}
+	if got, wall := d2-d1, time.Since(t0); got < 20*time.Millisecond || got > wall+50*time.Millisecond {
+		t.Fatalf("awake advanced %v while %v passed", got, wall)
+	}
+}
