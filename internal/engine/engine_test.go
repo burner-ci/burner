@@ -297,7 +297,10 @@ func TestOneJob(t *testing.T) {
 		t.Fatalf("%d instances made", made)
 	}
 	h, _, _ := r.l.History(10)
-	if len(h) != 1 || (h[0].Outcome != "succeeded" && h[0].Outcome != "runner exited 0") {
+	// The outcome is whichever word of the end came first: GitHub's, the
+	// runner's exit, or a reconcile's.
+	if len(h) != 1 || (h[0].Outcome != "succeeded" && h[0].Outcome != "runner exited 0" &&
+		h[0].Outcome != "ended while burner wasn't listening") {
 		t.Fatalf("journal: %+v", h)
 	}
 }
