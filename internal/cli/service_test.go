@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -172,7 +173,17 @@ func TestTokenSet(t *testing.T) {
 func TestStatusOtherError(t *testing.T) {
 	dir, _ := os.MkdirTemp("/tmp", "bcli")
 	defer os.RemoveAll(dir)
-	os.WriteFile(api.Socket(dir), nil, 0o600) // a file, not a socket
+	// A burner listens, on a socket this user may not open: permission
+	// denied, which isn't "nothing listens" on any system.
+	ln, err := net.Listen("unix", api.Socket(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	os.Chmod(api.Socket(dir), 0)
+	if os.Getuid() == 0 {
+		t.Skip("root opens any socket")
+	}
 	var out, errOut bytes.Buffer
 	d := Deps{Stdout: &out, Stderr: &errOut, Service: Service{Client: api.Dial(dir),
 		Ledger: func() ([]ledger.Attempt, []ledger.Entry, error) { return nil, nil, nil }}}
