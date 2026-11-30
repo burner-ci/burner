@@ -400,9 +400,11 @@ func TestTwoScaleSetsOnePlace(t *testing.T) {
 	t2.Queue = "burner-linux-n"
 	r := newRig(t, 1, target1, t2)
 	r.f.Reassign = 300 * time.Millisecond
+	// Both queued before burner starts: each scale set is told 1 at once,
+	// and each gets a job (as on the real repo, case 6).
+	r.f.AddJob(repo, "burner-linux")
+	r.f.AddJob(repo, "burner-linux")
 	r.start()
-	r.f.AddJob(repo, "burner-linux")
-	r.f.AddJob(repo, "burner-linux")
 	r.until("one runs", func() bool {
 		n := 0
 		for _, j := range r.f.Jobs() {
