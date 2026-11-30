@@ -907,3 +907,34 @@ func TestReconciledEndEndsALingeringRunner(t *testing.T) {
 	r.f.Finish(j.ID, "succeeded")
 	r.until("ended and gone", func() bool { live, _, _ := r.env.counts(); return live == 0 && r.ledgerEmpty() })
 }
+
+// A job of ours ends and, in the same message, GitHub assigns the scale set
+// the next: the counts are demand, though they may still have the job that
+// ended, and no other message may come for five minutes (seen on
+// 2026-11-29). The next job starts at once.
+func TestNextJobInTheSameMessage(t *testing.T) {
+	r := newRig(t, 1)
+	r.f.NoFollowUp = true
+	r.start()
+	j1 := r.f.AddJob(repo, "burner-linux")
+	r.f.AddJob(repo, "burner-linux")
+	r.until("the first runs", func() bool { return r.job(0).State == forgetest.Running })
+	r.f.Finish(j1.ID, "succeeded")
+	r.until("the second runs", func() bool { return r.job(1).State == forgetest.Running })
+}
+
+// GitHub's counts right at once (as often on 2026-11-29): a job of ours ends,
+// the counts in the same message have it gone and the next job assigned; no
+// other message comes. The next job starts at once.
+func TestCountsRightAtOnce(t *testing.T) {
+	r := newRig(t, 2)
+	r.f.LagCounts = false
+	r.start()
+	j1 := r.f.AddJob(repo, "burner-linux")
+	j2 := r.f.AddJob(repo, "burner-linux")
+	r.until("two run", func() bool { return r.job(0).State == forgetest.Running && r.job(1).State == forgetest.Running })
+	r.f.AddJob(repo, "burner-linux") // waits for a place
+	r.f.Finish(j1.ID, "succeeded")
+	r.f.Finish(j2.ID, "succeeded")
+	r.until("the third runs", func() bool { return r.job(2).State == forgetest.Running })
+}

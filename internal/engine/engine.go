@@ -124,6 +124,7 @@ type target struct {
 	saidDown    bool
 	preparing   int  // attempts being checked before they take a place
 	reconcile   bool // a reconcile is owed (a new session, or one that failed)
+	assignedNow int  // jobs assigned since the last counts
 	// ending: jobs of ours that are over, which GitHub's count may still
 	// have: each counts as supply until GitHub's counts have caught up, so no
 	// instance is made for a job that is over.
@@ -178,15 +179,24 @@ func (t *target) hasEnding(name string) bool {
 	return false
 }
 
-// counted is GitHub's counts coming: the second after a job's end has it no
-// more; a new session's are whole. t is locked.
-func (t *target) counted(fresh bool) {
+// counted is GitHub's counts coming, before they replace t.stats. GitHub's
+// counts were seen both right at once and a message behind (2026-11-29). So:
+// each job fewer in the assigned count than in the last counts, and each job
+// assigned in this message (which the count may not have, where it still has
+// one that ended), accounts for one ended job of ours, which stops counting;
+// otherwise one stops at the second counts after GitHub's word of its end; a
+// new session's counts are whole. t is locked.
+func (t *target) counted(fresh bool, now forge.Stats) {
+	drop := max(0, t.stats.Assigned-now.Assigned) + t.assignedNow
+	t.assignedNow = 0
 	for name, x := range t.ending {
-		if fresh {
+		switch {
+		case fresh:
 			delete(t.ending, name)
-			continue
-		}
-		if x.told {
+		case x.told && drop > 0:
+			drop--
+			delete(t.ending, name)
+		case x.told:
 			x.statsAfter++
 			if x.statsAfter >= 2 {
 				delete(t.ending, name)
@@ -478,8 +488,12 @@ func (e *Engine) handle(ctx context.Context, t *target, ev forge.Event) {
 	switch ev.Kind {
 	case forge.EventStats:
 		e.mu.Lock()
+		changed := ev.Stats.Assigned != t.stats.Assigned || ev.Stats.Running != t.stats.Running || ev.Fresh
+		t.counted(ev.Fresh, ev.Stats)
 		t.stats, t.known, t.connected = ev.Stats, true, true
-		t.counted(ev.Fresh)
+		if changed {
+			e.logf("%s: %s: GitHub counts %d assigned, %d running", t.Repo, t.Queue, ev.Stats.Assigned, ev.Stats.Running)
+		}
 		down := t.saidDown
 		t.saidDown = false
 		if ev.Fresh {
@@ -494,6 +508,10 @@ func (e *Engine) handle(ctx context.Context, t *target, ev forge.Event) {
 		if ev.Fresh {
 			e.reconcileOwed(ctx)
 		}
+	case forge.EventJobAssigned:
+		e.mu.Lock()
+		t.assignedNow++
+		e.mu.Unlock()
 	case forge.EventJobStarted:
 		e.byRunner(t, ev.RunnerName, func(a ledger.Attempt) {
 			if a.Phase != ledger.PhaseRunning {
