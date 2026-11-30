@@ -95,8 +95,16 @@ var ErrNewerFormat = errors.New("written by a newer version of burner")
 
 // Settings is config.toml.
 type Settings struct {
-	Format int   `toml:"format"`
-	Pools  Pools `toml:"pools"`
+	Format    int       `toml:"format"`
+	Pools     Pools     `toml:"pools"`
+	Attention Attention `toml:"attention"`
+}
+
+// Attention is what burner runs when an item of its attention list appears,
+// and again when it clears (section 6): a program and its arguments, run with
+// a short, explicit environment that says which item and what of it.
+type Attention struct {
+	Command []string `toml:"command"`
 }
 
 // Pools are the limits. Absent means the default.
@@ -167,7 +175,7 @@ func LoadSettings(fsy fsys.FS, dir string) (*Settings, error) {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 	var s Settings
-	allowed := []string{"format", "pools", "pools.containers", "pools.linux-vm", "pools.macos"}
+	allowed := []string{"format", "pools", "pools.containers", "pools.linux-vm", "pools.macos", "attention", "attention.command"}
 	if err := decode(path, data, &s, allowed); err != nil {
 		return nil, err
 	}
@@ -180,6 +188,10 @@ func LoadSettings(fsy fsys.FS, dir string) (*Settings, error) {
 			return nil, &UnreadableError{Path: path, Line: keyLine(data, "pools", p.key),
 				Reason: fmt.Sprintf("pools.%s is %d; it must be from 0 to %d", p.key, *p.v, p.max)}
 		}
+	}
+	if c := s.Attention.Command; len(c) > 0 && !filepath.IsAbs(c[0]) {
+		return nil, &UnreadableError{Path: path, Line: keyLine(data, "attention", "command"),
+			Reason: fmt.Sprintf("attention.command must start with an absolute path (it runs without your PATH): %q", c[0])}
 	}
 	return &s, nil
 }

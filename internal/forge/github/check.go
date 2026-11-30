@@ -13,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/burner-ci/burner/internal/config"
 	"github.com/burner-ci/burner/internal/forge"
+	"github.com/burner-ci/burner/internal/token"
 )
 
 // API is GitHub's REST API root.
@@ -27,9 +29,20 @@ type Client struct {
 	Token func(ctx context.Context) (string, error)
 }
 
-// New is a Client for github.com with a token from gh.
+// DefaultToken is burner's token (section 2): gh's when gh is installed and
+// signed in, else the one burner keeps.
+func DefaultToken(ctx context.Context) (string, error) {
+	dir, err := config.DefaultDir()
+	if err != nil {
+		return "", err
+	}
+	tok, _, err := token.Default(dir).Get(ctx)
+	return tok, err
+}
+
+// New is a Client for github.com with burner's token.
 func New() *Client {
-	return &Client{Base: API, HTTP: &http.Client{Timeout: 30 * time.Second}, Token: TokenFromGH}
+	return &Client{Base: API, HTTP: &http.Client{Timeout: 30 * time.Second}, Token: DefaultToken}
 }
 
 // ErrOtherHost is a redirect away from the API's host. The token goes to that

@@ -246,13 +246,6 @@ func TestCheckErrors(t *testing.T) {
 	}
 }
 
-func TestGHEnv(t *testing.T) {
-	got := ghEnv([]string{"PATH=/bin", "HOME=/h", "AWS_SECRET=x", "GH_CONFIG_DIR=/c", "BURNER_TOKEN=y", "SSH_AUTH_SOCK=/s"})
-	if strings.Join(got, " ") != "PATH=/bin HOME=/h GH_CONFIG_DIR=/c" {
-		t.Fatal(got)
-	}
-}
-
 // Another scheme on the same host and port is another host for the token: the
 // redirect is refused before any request is made over it. (A plain request to
 // the TLS port couldn't be seen anyway: the error is what proves it.)

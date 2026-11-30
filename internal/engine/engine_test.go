@@ -938,3 +938,131 @@ func TestCountsRightAtOnce(t *testing.T) {
 	r.f.Finish(j2.ID, "succeeded")
 	r.until("the third runs", func() bool { return r.job(2).State == forgetest.Running })
 }
+
+type fakeAttention struct {
+	mu    sync.Mutex
+	items map[string]string
+	log   []string
+}
+
+func (a *fakeAttention) Raise(key, cause, _ string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.items == nil {
+		a.items = map[string]string{}
+	}
+	if _, ok := a.items[key]; !ok {
+		a.log = append(a.log, "+"+key)
+	}
+	a.items[key] = cause
+}
+
+func (a *fakeAttention) Clear(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, ok := a.items[key]; ok {
+		a.log = append(a.log, "-"+key)
+		delete(a.items, key)
+	}
+}
+
+func (a *fakeAttention) has(key string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.items[key]
+	return ok
+}
+
+// A template that isn't ready, and a repo refused, are on the attention list
+// while they last.
+func TestAttentionItems(t *testing.T) {
+	r := newRig(t, 1)
+	att := &fakeAttention{}
+	r.cfg.Attention = att
+	r.cfg.Pause = 50 * time.Millisecond
+	r.env.readyErr = errors.New("Docker doesn't answer")
+	r.start()
+	r.f.AddJob(repo, "burner-linux")
+	r.until("raised", func() bool { return att.has("ready:docker") })
+	r.env.mu.Lock()
+	r.env.readyErr = nil
+	r.env.mu.Unlock()
+	r.until("cleared and running", func() bool { return !att.has("ready:docker") && r.job(0).State == forgetest.Running })
+
+	r2 := newRig(t, 1)
+	att2 := &fakeAttention{}
+	r2.cfg.Attention = att2
+	r2.cfg.RecheckRefused = 50 * time.Millisecond
+	r2.f.AddRepo(forge.RepoInfo{ID: 42, Repo: repo, Visibility: forge.Public, Admin: true, ActionsEnabled: true})
+	r2.start()
+	r2.until("refused", func() bool { return att2.has("refused:octo/demo") })
+	r2.f.AddRepo(forge.RepoInfo{ID: 42, Repo: repo, Visibility: forge.Private, Admin: true, ActionsEnabled: true})
+	r2.until("admitted", func() bool { return !att2.has("refused:octo/demo") })
+}
+
+type countAwake struct {
+	mu   sync.Mutex
+	n    int
+	most int
+}
+
+func (c *countAwake) Hold()     { c.mu.Lock(); c.n++; c.most = max(c.most, c.n); c.mu.Unlock() }
+func (c *countAwake) Release()  { c.mu.Lock(); c.n--; c.mu.Unlock() }
+func (c *countAwake) held() int { c.mu.Lock(); defer c.mu.Unlock(); return c.n }
+
+// The host is held awake while a job runs, and no longer.
+func TestAwakeWhileAJobRuns(t *testing.T) {
+	r := newRig(t, 1)
+	aw := &countAwake{}
+	r.cfg.Awake = aw
+	r.start()
+	if aw.held() != 0 {
+		t.Fatal("held with no job")
+	}
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("held while it runs", func() bool { return r.job(0).State == forgetest.Running && aw.held() == 1 })
+	r.f.Finish(j.ID, "succeeded")
+	r.until("let go after", func() bool { live, _, _ := r.env.counts(); return live == 0 && aw.held() == 0 })
+}
+
+// A new runner image is used by the next attempt; the line a runner prints
+// goes to the job's log, not burner's.
+func TestNewTemplateAndJobLines(t *testing.T) {
+	r := newRig(t, 1)
+	var mu sync.Mutex
+	var jobLines []string
+	r.cfg.JobLog = func(handle, l string) { mu.Lock(); jobLines = append(jobLines, handle+" "+l); mu.Unlock() }
+	r.start()
+	j := r.f.AddJob(repo, "burner-linux")
+	r.until("runs", func() bool { return r.job(0).State == forgetest.Running })
+	r.en.SetTemplate("img@sha256:" + strings.Repeat("c", 64))
+	r.f.Finish(j.ID, "succeeded")
+	r.until("gone", func() bool { return r.ledgerEmpty() })
+	r.f.AddJob(repo, "burner-linux")
+	r.until("the next runs", func() bool { return r.job(1).State == forgetest.Running })
+	all, _ := r.l.Attempts()
+	if len(all) != 1 || !strings.HasSuffix(all[0].Template, strings.Repeat("c", 64)) {
+		t.Fatalf("the next attempt's template: %+v", all)
+	}
+	h, _, _ := r.l.History(5)
+	if len(h) != 1 || !strings.HasSuffix(h[0].Template, strings.Repeat("b", 64)) {
+		t.Fatalf("the first kept its own: %+v", h)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(jobLines) == 0 || !strings.Contains(strings.Join(jobLines, "\n"), lineListening) {
+		t.Fatalf("job lines: %q", jobLines)
+	}
+}
+
+func TestSnapshot(t *testing.T) {
+	r := newRig(t, 1)
+	r.start()
+	r.until("watched", func() bool {
+		s := r.en.Snapshot()
+		return len(s) == 1 && s[0].Watched && s[0].Connected
+	})
+	if s := r.en.Snapshot()[0]; s.Repo != "octo/demo" || s.Queue != "burner-linux-m" || s.ScaleSet == 0 {
+		t.Fatalf("%+v", s)
+	}
+}
