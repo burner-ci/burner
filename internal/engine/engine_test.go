@@ -1229,3 +1229,27 @@ func (brokenInstances) Find(context.Context, string) (bool, error) { return true
 func (brokenInstances) Destroy(context.Context, string, string) error {
 	return errors.New("Docker doesn't answer")
 }
+
+// A job the reconcile finds over counts as over: GitHub's counts may still
+// have it, and no instance is made for it (seen on a slow CI runner, where the
+// reconcile of a session's first counts came after the job's end).
+func TestReconciledEndNotRemade(t *testing.T) {
+	r := newRig(t, 1)
+	en := New(r.cfg)
+	tg := en.targets[0]
+	a, _ := r.l.Begin(ledger.Spec{Forge: ForgeName, Repo: repo.String(), Queue: tg.Queue, Label: "burner-linux",
+		Pool: "containers", Backend: "docker", Template: r.cfg.Template, HandlePrefix: "burner-linux"}, 1)
+	r.l.Created(a.ID, strings.Repeat("a", 64))
+	r.l.RunnerRequested(a.ID, tg.Queue+"-abcdefghij")
+	r.l.RunnerRegistered(a.ID, 99)
+	r.l.Listening(a.ID)
+	r.l.Running(a.ID)
+	tg.stats = forge.Stats{Assigned: 1}
+	en.reconcile(context.Background(), tg)
+	if n, _ := r.l.Supply(ForgeName, repo.String(), tg.Queue); n != 0 {
+		t.Fatal(n)
+	}
+	if c := tg.endingCount(time.Now()); c != 1 {
+		t.Fatalf("the job found over isn't counted: %d", c)
+	}
+}

@@ -780,6 +780,9 @@ func (e *Engine) reconcile(ctx context.Context, t *target) bool {
 			e.c.Ledger.JobEnded(ForgeName, t.Repo.String(), a.RunnerName, "ended while burner wasn't listening")
 			e.logf("%s: %s's job ended while burner wasn't listening", t.Repo, a.RunnerName)
 			e.mu.Lock()
+			// Over, as a job GitHub says ended is: its counts may still have
+			// it, and no instance is made for it.
+			t.ended(a.RunnerName, true, e.c.Now())
 			_, live := e.cancels[a.ID]
 			if live {
 				e.lingers[a.ID] = e.c.Now().Add(e.c.Linger) // its runner ends on its own, or is ended
