@@ -9,6 +9,10 @@ A few words first:
   GitHub owns. burner starts a runner on your machine for each job, in a new **instance**: a container, or a VM.
 - burner asks GitHub for jobs through a **scale set**: a queue GitHub keeps for burner, one per repository,
   environment and machine. burner makes it and removes it; you don't touch it.
+- An **environment** is where a job runs: `linux` (a container), `linux-vm` or `macos` (a VM). Each has a
+  **pool**: the most instances of it at once. A job beyond that waits for a place.
+- The **ledger** is burner's record of what it has started and still owes (an instance to delete, a runner to
+  remove), kept so that nothing is lost if burner stops at a bad moment ([How it works](how-it-works.md#the-ledger)).
 
 ## What you need
 
@@ -98,7 +102,7 @@ Name it, or run `burner add` with no name in a checkout of it (burner takes its 
 $ burner add octo/demo
 Serving octo/demo here on linux.
   runs-on for linux: burner-linux, or [self-hosted, Linux, ARM64, burner-linux]
-Its jobs run once burner is up here: burner up installs the service; burner run serves in the foreground.
+Its jobs run once burner is up here: burner up installs the service, or restarts it on the new list; a burner run in the foreground serves it once started again.
 ```
 
 burner checks the repository first: it must exist, you must administer it, and it must be private
@@ -163,7 +167,7 @@ Needs you:
 
 The CPUs depend on your machine ([Configuration](configuration.md#container)).
 
-The "Needs you" item is there because that token ends in five days; a token without an end date, or gh's, gives
+The "Needs you" item is there because that token ends in five days; a token without an end date gives
 none. Once the job is over:
 
 ```console

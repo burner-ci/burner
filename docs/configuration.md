@@ -11,6 +11,8 @@ burner says which file and which line, and keeps what it had. A running burner r
 
 ## config.toml
 
+An example, with every key (the values aren't the defaults; those are in the tables below):
+
 ```toml
 format = 1
 
@@ -157,6 +159,7 @@ burner down           # afterwards: removes its scale sets from GitHub
   later `kill -INT $(cat /tmp/test/run.pid)`.
 - The images are the service's too: keep them when `burner down` lists them.
 - `gh` reads its own sign-in from `XDG_CONFIG_HOME` too, so in that shell `gh` isn't signed in (run it in
-  another shell); burner itself still finds gh's token.
+  another shell). On a Mac, where gh keeps its token in the keychain, burner still finds it; on Linux, where gh
+  may keep it in a file under `XDG_CONFIG_HOME`, it may not (not tested): set a token for the test burner there.
 - The state folder is made by `burner run`, not by `burner add`. Its `machine` file holds a name of its own, so
   the second burner's scale sets don't share the service's names.

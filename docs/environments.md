@@ -32,7 +32,8 @@ job (a clone is made in a fraction of a second and shares the template's disk un
 copies GitHub's runner into it, runs the job, and deletes the clone. The template itself is only ever cloned:
 burner never starts or changes it.
 
-VM jobs need [VMPal](#what-burner-needs-of-vmpal) on a Mac. They aren't built for Linux machines, nor for Macs
+VM jobs need VMPal, a Mac app that runs macOS and Linux VMs on Apple silicon
+([what burner needs of it](#what-burner-needs-of-vmpal)). They aren't built for Linux machines, nor for Macs
 without VMPal (Tart is planned after the first release).
 
 ### What burner needs of VMPal
@@ -93,6 +94,15 @@ The template's updates are turned off, so clones start the same each time. To up
 
 The waiting jobs start within 30 seconds of the template being shut down. This procedure wasn't run end to end for
 this page; each step was, apart.
+
+### Serving a repository on a VM
+
+1. Make the template ([above](#making-a-template)) and name it in `config.toml`, under `[templates]`
+   ([Configuration](configuration.md#templates)).
+2. `burner add octo/demo --env linux-vm` (or `--env linux,macos`, …). burner says what a VM job can reach on your
+   network, and asks for your yes ([Security](security.md#a-job-in-a-vm)).
+3. `burner up`, so the running burner reads the new list and config.
+4. `burner env check`, then `runs-on: burner-linux-vm` (or `burner-macos`) in the workflow.
 
 ### burner env check
 

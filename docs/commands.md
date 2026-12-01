@@ -37,9 +37,9 @@ burner remove [owner/name | --id N]
 Stops serving a repository. With no name, the checkout's. `--id N` takes the entry by the number `burner list`
 shows, without asking GitHub (for a repository deleted or renamed since).
 
-Changes: `repos.toml`. A running burner keeps serving the repository until it restarts (`burner up`), and the
-repository's scale set stays on GitHub, idle. To take that off too: `burner down`, then `burner remove`, then
-`burner up`.
+Changes: `repos.toml`. A running burner keeps serving the repository until it restarts: `burner up`, or, when it
+was the last one, `burner down`. Its scale set stays on GitHub, idle: [Running it](running.md#uninstalling) says
+how to take it off.
 
 ## burner list
 
@@ -117,7 +117,7 @@ Lines marked "job|" are a job's runner's: they are in part the job's, not burner
 2026-11-30 22:33:38 octo/demo: burner-linux-mymac-1a2b-zyrfmjcxez's job ended: succeeded
 2026-11-30 22:33:38 octo/demo: burner-linux-mymac-1a2b: GitHub counts 1 assigned, 1 running
 2026-11-30 22:33:38 octo/demo: burner-linux-63pwosv3rg: runner exited 0
-2026-11-30 22:33:57 burner-linux-7smijsdpef job| 2026-12-01 03:33:57Z: Job time-limit completed with result: Canceled
+…
 2026-11-30 22:33:58 burner-linux-7smijsdpef job| √ Removed .credentials
 2026-11-30 22:33:58 burner-linux-7smijsdpef job| √ Removed .runner
 2026-11-30 22:33:58 octo/demo: burner-linux-mymac-1a2b-nyf1dssp08's job ended: canceled

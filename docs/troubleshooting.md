@@ -16,7 +16,8 @@ appears and when it clears ([Configuration](configuration.md#attention)). Items 
 
 GitHub says when a token expires; burner tells you a week before. Make a new fine-grained token with the same access
 (Administration, read and write, on the repositories served), and give it to burner: `burner token set`. A token
-without an end date, and gh's, give no such item.
+without an end date gives no such item. For gh's token, the remedy is to sign gh in again (`gh auth login`), or to
+give burner a token of its own.
 
 ### sign-in
 
@@ -96,6 +97,7 @@ Each line `doctor` can mark `NO`, by its name:
 |---|---|---|
 | `sign-in` | burner has no GitHub token | `gh auth login`, or `burner token set` |
 | `sign-in` | …, which GitHub refuses | the token was revoked or has expired: set another |
+| `sign-in` | the token file … can be read by others | `chmod 600 ~/.config/burner/token` (Linux) |
 | `security` | `/usr/bin/security` can't be run (macOS) | the keychain tool is part of macOS: check the system |
 | `docker` | not found | install Docker |
 | `docker` | found at …, and the daemon doesn't answer | start Docker (Docker Desktop on a Mac) |
@@ -116,7 +118,9 @@ Each line `doctor` can mark `NO`, by its name:
 
 GitHub shows the job "Waiting for a runner to pick up this job". Check, in order:
 
-1. `burner status`: is burner running, and is the repository's scale set "watched"?
+1. `burner status`: is burner running, and is the repository's scale set "watched"? The other states: "not
+   watched yet" (burner has just started, or is making the scale set), "GitHub doesn't answer" (it tries again),
+   "refused: …" (an item under **Needs you** says why), "paused until …" (GitHub refused too often: it waits).
 2. Is there an item under **Needs you**? It says why jobs of that environment wait.
 3. Does `runs-on` match? `burner-linux`, `burner-linux-vm`, `burner-macos`, served for that repository
    (`burner list`). A job asking for another architecture (`X64` on an Apple silicon Mac) waits forever.

@@ -282,7 +282,7 @@ func TestAttentionItems(t *testing.T) {
 func TestDoctorLines(t *testing.T) {
 	src := code(t, "../internal/serve", "../internal/cli")
 	inCode := map[string]bool{}
-	for _, m := range regexp.MustCompile(`add\("([a-z]+(?: [a-z]+)?) ?"`).FindAllStringSubmatch(src, -1) {
+	for _, m := range regexp.MustCompile(`add\("([a-z-]+(?: [a-z-]+)?) ?"`).FindAllStringSubmatch(src, -1) {
 		inCode[m[1]] = true
 	}
 	for _, n := range []string{"burner run", "service", "binary", "attention"} {
@@ -299,6 +299,17 @@ func TestDoctorLines(t *testing.T) {
 		}
 		if !strings.Contains(section, "`"+n+"`") && !strings.Contains(section, "`"+n+" ") {
 			t.Errorf("troubleshooting.md's doctor section doesn't name the line %q", n)
+		}
+	}
+	// And each line of the page's table is one doctor has.
+	table := section[:strings.Index(section, "\n## ")]
+	for _, m := range regexp.MustCompile("(?m)^\\| `([a-z -]+?)(?: octo/demo)?(?: [a-z-]+)?` \\|").FindAllStringSubmatch(table, -1) {
+		n := m[1]
+		if strings.HasPrefix(m[0], "| `repo ") {
+			n = "repo"
+		}
+		if !inCode[n] {
+			t.Errorf("troubleshooting.md's doctor table has the line %q, which doctor doesn't print", n)
 		}
 	}
 }
