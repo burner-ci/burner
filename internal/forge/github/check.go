@@ -3,6 +3,8 @@ package github
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +54,64 @@ var tokenFrom atomic.Value
 func TokenFrom() string {
 	s, _ := tokenFrom.Load().(string)
 	return s
+}
+
+// ExpiryHeader is where GitHub says when the token of a request expires: a
+// fine-grained or a classic token with an end date has it on every answer
+// ("2026-12-06 05:00:00 UTC"); a token without one, gh's sign-in among them,
+// doesn't.
+const ExpiryHeader = "GitHub-Authentication-Token-Expiration"
+
+// expiry is GitHub's word on one token: which (a fingerprint, never the
+// token), and when it ends.
+type expiry struct {
+	token string
+	at    time.Time
+	known bool
+}
+
+var (
+	tokenExpiry atomic.Value // expiry
+	tokenUsed   atomic.Value // the fingerprint of the token burner used last
+)
+
+// fingerprint names a token without being one.
+func fingerprint(tok string) string {
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:8])
+}
+
+// TokenExpires is when the token burner used last expires, as GitHub said
+// with its answer to that token; ok is false when GitHub gave no date (a
+// token that doesn't expire), hasn't answered that token yet, or its word was
+// of another token (the one before, replaced since).
+func TokenExpires() (at time.Time, ok bool) {
+	e, _ := tokenExpiry.Load().(expiry)
+	used, _ := tokenUsed.Load().(string)
+	if !e.known || e.token != used {
+		return time.Time{}, false
+	}
+	return e.at, true
+}
+
+// noteExpiry keeps what an answer GitHub gave to a token says of its end. A
+// date burner can't read is no date. Only the token used last is noted: a
+// late answer to the one it replaced says nothing of it.
+func noteExpiry(h http.Header, tok string) {
+	fp := fingerprint(tok)
+	if used, _ := tokenUsed.Load().(string); used != fp {
+		return
+	}
+	v := strings.TrimSpace(h.Get(ExpiryHeader))
+	// A zone by name is UTC only: Go reads any other name as no offset at
+	// all, which would be hours off.
+	for _, layout := range []string{"2006-01-02 15:04:05 UTC", "2006-01-02 15:04:05 -0700", time.RFC3339} {
+		if at, err := time.Parse(layout, v); err == nil {
+			tokenExpiry.Store(expiry{token: fp, at: at.UTC(), known: true})
+			return
+		}
+	}
+	tokenExpiry.Store(expiry{token: fp})
 }
 
 // ErrNoToken is burner's token not to be had at all: none kept and gh not
@@ -128,6 +188,7 @@ func (c *Client) request(ctx context.Context, method, path string, v any) error 
 	if err != nil {
 		return err
 	}
+	tokenUsed.Store(fingerprint(tok))
 	// The token goes to the API's own scheme and host, whatever path is
 	// asked: a path is an absolute one, and what it makes is checked.
 	base, err := url.Parse(c.Base)
@@ -156,6 +217,9 @@ func (c *Client) request(ctx context.Context, method, path string, v any) error 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
 		return fmt.Errorf("reading GitHub's answer: %w", err)
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		noteExpiry(resp.Header, tok) // the token was taken: what GitHub says of its end
 	}
 	switch {
 	case resp.StatusCode == http.StatusOK:

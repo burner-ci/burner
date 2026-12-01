@@ -77,12 +77,16 @@ func status(ctx context.Context, args []string, d Deps) error {
 	if s.Draining {
 		fmt.Fprintln(w, "It takes no new job, and stops once the jobs under way end (burner down --wait, or burner up's restart).")
 	}
-	switch s.Token {
-	case "":
-	case "gh":
-		fmt.Fprintln(w, "GitHub token: gh's (none set with burner token set).")
-	default:
-		fmt.Fprintf(w, "GitHub token: the one set with burner token set, from the %s.\n", s.Token)
+	if s.Token != "" {
+		if s.Token == "gh" {
+			fmt.Fprint(w, "GitHub token: gh's (none set with burner token set)")
+		} else {
+			fmt.Fprintf(w, "GitHub token: the one set with burner token set, from the %s", s.Token)
+		}
+		if !s.TokenExpires.IsZero() {
+			fmt.Fprintf(w, "; it %s", api.ExpiryWords(s.TokenExpires, time.Now()))
+		}
+		fmt.Fprintln(w, ".")
 	}
 	r := s.Runner
 	fmt.Fprintf(w, "Runner %s (%s).", r.Version, r.Image)

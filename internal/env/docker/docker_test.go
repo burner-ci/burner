@@ -49,6 +49,7 @@ type fakeDocker struct {
 	streams   bool                // docker exec writes stdout and stderr at once, as the real one's two copiers do
 	next      int
 	df        string // what df -Pk / answers in a probe container
+	info      string // what docker info answers for its CPUs
 }
 
 func newFake(t *testing.T) *fakeDocker {
@@ -123,6 +124,8 @@ func (f *fakeDocker) Run(ctx context.Context, args, extra []string, _ io.Reader,
 		}
 	}
 	switch {
+	case args[0] == "info":
+		fmt.Fprintln(stdout, f.info)
 	case args[0] == "run" && slices.Contains(args, "df"):
 		if !slices.Contains(args, "--rm") || args[slices.Index(args, "--network")+1] != "none" || !slices.Contains(args, holderID) {
 			f.t.Errorf("the disk probe ran as %v", args)
@@ -908,5 +911,83 @@ func TestReadyFullDisk(t *testing.T) {
 		if c[0] == "run" {
 			t.Fatal("the disk was asked about with MinFree 0")
 		}
+	}
+}
+
+// A container's share of Docker's CPUs: divided among the pool's places, and
+// at least 2.
+func TestShare(t *testing.T) {
+	for _, c := range []struct {
+		cpus, places int
+		want         string
+	}{{18, 2, "9"}, {18, 1, "18"}, {4, 2, "2"}, {3, 4, "2"}, {16, 0, "16"}, {10, 3, "3"}, {1, 2, "1"}} {
+		if got := Share(c.cpus, c.places); got != c.want {
+			t.Errorf("%d CPUs, %d places: %s, want %s", c.cpus, c.places, got, c.want)
+		}
+	}
+	// What a container is made with is what Limits says.
+	f := newFake(t)
+	d := New(Options{HostAddrs: noAddrs, Docker: f, CPUs: "9", Memory: "6g"})
+	f.info = "18"
+	if cpus, mem := d.Limits(context.Background()); cpus != "9" || mem != "6g" {
+		t.Fatal(cpus, mem)
+	}
+	if cpus, mem := New(Options{Docker: f}).Limits(context.Background()); cpus != "2" || mem != "4g" {
+		t.Fatal(cpus, mem)
+	}
+	// More than Docker has can't be given: what it has.
+	f.info = "8"
+	if cpus, _ := New(Options{Docker: f, CPUs: "12"}).Limits(context.Background()); cpus != "8" {
+		t.Fatal(cpus)
+	}
+	if cpus, _ := New(Options{Docker: f, CPUs: "1.5"}).Limits(context.Background()); cpus != "1.5" {
+		t.Fatal(cpus)
+	}
+	// The share: Docker is asked when a container is to be made, not before,
+	// and once; when it can't say, 2, and it is asked again next time.
+	calls := len(f.calls)
+	f.info = ""
+	shared := New(Options{HostAddrs: noAddrs, Docker: f, Places: 2})
+	if len(f.calls) != calls {
+		t.Fatal("Docker was asked when the environment was made")
+	}
+	f.info = "18"
+	if cpus, _ := shared.Limits(context.Background()); cpus != "9" {
+		t.Fatal(cpus)
+	}
+	shared.Limits(context.Background())
+	asked := 0
+	for _, c := range f.calls[calls:] {
+		if c[0] == "info" {
+			asked++
+		}
+	}
+	if asked != 1 {
+		t.Fatalf("Docker was asked %d times", asked)
+	}
+	down := New(Options{HostAddrs: noAddrs, Docker: f, Places: 2})
+	f.info = "not a number"
+	if cpus, _ := down.Limits(context.Background()); cpus != "2" {
+		t.Fatal(cpus)
+	}
+	f.info = "4"
+	if cpus, _ := down.Limits(context.Background()); cpus != "2" {
+		t.Fatal(cpus)
+	}
+	f.info = "32"
+	if cpus, _ := New(Options{HostAddrs: noAddrs, Docker: f, Places: 2}).Limits(context.Background()); cpus != "16" {
+		t.Fatal(cpus)
+	}
+	if _, err := d.Create(context.Background(), img, "burner-linux-abcdefghij"); err != nil {
+		t.Fatal(err)
+	}
+	made := ""
+	for _, c := range f.calls {
+		if j := strings.Join(c, " "); strings.Contains(j, "--cpus") {
+			made = j
+		}
+	}
+	if !strings.Contains(made, "--cpus 9") || !strings.Contains(made, "--memory 6g") {
+		t.Fatalf("the job's container was made with %q", made)
 	}
 }

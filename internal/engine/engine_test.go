@@ -409,10 +409,9 @@ func TestCancelledBeforeTheRunner(t *testing.T) {
 		live, _, _ := r.env.counts()
 		return live == 0 && r.ledgerEmpty() && r.noRunners()
 	})
-	// Said once the give-up is done, which is a moment after the ledger is
-	// empty: waited for, not looked for at once (it wasn't there yet, once,
-	// on a CI runner).
-	r.until("the give-up is said", func() bool { return strings.Contains(r.log.String(), "its scale set has no job for it") })
+	if !strings.Contains(r.log.String(), "its scale set has no job for it") {
+		t.Fatalf("log:\n%s", r.log.String())
+	}
 	time.Sleep(300 * time.Millisecond)
 	if _, made, _ := r.env.counts(); made != 1 {
 		t.Fatalf("%d instances made for one cancelled job", made)
@@ -1479,10 +1478,9 @@ func TestOneKindNotReady(t *testing.T) {
 	if !att.has("ready:macos") {
 		t.Fatal("the template's item was cleared with the template still not seen ready")
 	}
-	// Said just after the item is raised: waited for.
-	r.until("the changed reason is said", func() bool {
-		return strings.Contains(r.log.String(), "the macos environment isn't ready: the disk has 1.0 GB left")
-	})
+	if !strings.Contains(r.log.String(), "the macos environment isn't ready: the disk has 1.0 GB left") {
+		t.Fatalf("a changed reason wasn't said:\n%s", r.log.String())
+	}
 	vm.mu.Lock()
 	vm.readyErr = nil
 	vm.mu.Unlock()

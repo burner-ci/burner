@@ -21,7 +21,6 @@ import (
 	"github.com/burner-ci/burner/internal/api"
 	"github.com/burner-ci/burner/internal/cli"
 	"github.com/burner-ci/burner/internal/config"
-	"github.com/burner-ci/burner/internal/disk"
 	"github.com/burner-ci/burner/internal/env/docker"
 	"github.com/burner-ci/burner/internal/forge/github"
 	"github.com/burner-ci/burner/internal/fsys"
@@ -140,7 +139,7 @@ func local(configDir, stateDir string) cli.Service {
 				return []api.Check{{Name: "config", Detail: err.Error()}}
 			}
 			w := serve.CheckWith{Settings: settings, Served: served, VMPal: serve.VMCLI(), Runners: serve.LastTarballs(stateDir),
-				Docker: docker.New(docker.Options{MinFree: uint64(settings.Disk.MinFree(config.EnvLinux)) * disk.GB})}
+				Docker: docker.New(serve.ContainerOptions(settings))}
 			rel, err := runner.Latest(ctx, github.New())
 			if err == nil {
 				// The runner's files for the VM kinds that have a template,

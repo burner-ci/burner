@@ -345,3 +345,32 @@ func TestLocalNetworkKept(t *testing.T) {
 		t.Fatalf("%+v %v", s, err)
 	}
 }
+
+// What a job's container may use is a setting; absent, burner's share.
+func TestContainerSettings(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) {
+		t.Helper()
+		os.WriteFile(filepath.Join(dir, SettingsFile), []byte("format = 1\n"+body), 0o600)
+	}
+	s, err := LoadSettings(fsys.OS{}, dir)
+	if err != nil || s.Container.CPUs != nil || s.Container.Memory != "" {
+		t.Fatalf("%+v %v", s, err)
+	}
+	write("[container]\ncpus = 6\nmemory = \"6g\"\n")
+	if s, err = LoadSettings(fsys.OS{}, dir); err != nil || *s.Container.CPUs != 6 || s.Container.Memory != "6g" {
+		t.Fatalf("%+v %v", s, err)
+	}
+	write("[container]\ncpus = 1.5\nmemory = \"6144m\"\n")
+	if s, err = LoadSettings(fsys.OS{}, dir); err != nil || *s.Container.CPUs != 1.5 {
+		t.Fatalf("%+v %v", s, err)
+	}
+	for _, bad := range []string{"[container]\ncpus = 0\n", "[container]\ncpus = -2\n", "[container]\ncpus = nan\n", "[container]\ncpus = inf\n", "[container]\nmemory = \"lots\"\n",
+		"[container]\nmemory = \"4\"\n", "[container]\nmemory = \"--privileged\"\n", "[container]\nmemory = 4\n", "[container]\ngpus = 1\n"} {
+		write(bad)
+		var ue *UnreadableError
+		if _, err := LoadSettings(fsys.OS{}, dir); !errors.As(err, &ue) {
+			t.Errorf("%q was taken: %v", bad, err)
+		}
+	}
+}

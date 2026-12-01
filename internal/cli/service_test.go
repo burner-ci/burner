@@ -23,7 +23,7 @@ type running struct{}
 
 func (running) Status() api.Status {
 	return api.Status{Format: api.Format, PID: 99, Machine: "m1", Runner: api.Runner{Version: "2.338.2", Image: "img"},
-		Awake:     true,
+		Awake: true, Token: "keychain", TokenExpires: time.Now().Add(5*24*time.Hour + time.Hour),
 		Targets:   []engine.TargetState{{Repo: "octo/demo", Queue: "burner-linux-m1", Watched: true, Connected: true}},
 		Pools:     []api.Pool{{Name: "containers", Size: 2, Used: 1}},
 		Attempts:  []ledger.Attempt{{Handle: "burner-linux-abcdefghij", Repo: "octo/demo", Phase: ledger.PhaseRunning}},
@@ -85,7 +85,8 @@ func TestCommandsWithABurner(t *testing.T) {
 	if code := Run(context.Background(), []string{"status"}, d); code != 0 {
 		t.Fatal(code)
 	}
-	for _, want := range []string{"process 99", "Runner 2.338.2", "Places taken: containers 1 of 2.", "kept awake", "octo/demo, scale set burner-linux-m1: watched",
+	for _, want := range []string{"process 99", "Runner 2.338.2", "Places taken: containers 1 of 2.", "kept awake",
+		"GitHub token: the one set with burner token set, from the keychain; it expires on ", ", in 5 days.", "octo/demo, scale set burner-linux-m1: watched",
 		"burner-linux-abcdefghij", "Needs you:", "remedy: burner token set", "Last finished:"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("status lacks %q:\n%s", want, out)

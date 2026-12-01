@@ -264,7 +264,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	}
 	d := o.Docker
 	if d == nil {
-		d = docker.New(docker.Options{MinFree: uint64(settings.Disk.MinFree(config.EnvLinux)) * disk.GB})
+		d = docker.New(ContainerOptions(settings))
 	}
 	vcli := o.VMPal
 	if vcli == nil {
@@ -315,6 +315,8 @@ func Run(ctx context.Context, o Options) (err error) {
 	book.Printf("burner: machine %s, runner %s (%s)", machine, runners.status().Version, cmpOr(template, "for VMs"))
 	kinds := map[string]engine.Kind{}
 	if needs[config.EnvLinux] {
+		cpus, mem := d.Limits(ctx)
+		book.Printf("burner: each job's container gets %s CPUs and %s of memory", cpus, mem)
 		// A linux environment that isn't ready is an item of the attention
 		// list, as a VM's is: the other kinds go on.
 		kinds[config.EnvLinux] = engine.Kind{Env: d, Backend: "docker", Template: template}
@@ -356,6 +358,9 @@ func Run(ctx context.Context, o Options) (err error) {
 	if !front.serving(svc) {
 		return nil
 	}
+	// Every hour, the token's end, when GitHub tells of one.
+	go watchToken(ctx, func(c context.Context) error { return f.API.Get(c, "/rate_limit", nil) }, github.TokenExpires, github.TokenFrom,
+		att, time.Now, time.Hour)
 	// Once a day, a newer runner: the next job uses it.
 	go runners.loop(ctx, func(img string) {
 		if img != "" {
@@ -509,4 +514,17 @@ func Kept(ctx context.Context, stateDir string) []string {
 // shellQuote is a path as one word of a command to paste into a shell.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// ContainerOptions are the linux environment's settings: the room a job's
+// container needs, and what it may use: from config.toml, or else burner's
+// share of Docker's CPUs, which Docker is asked for only when a container is
+// to be made.
+func ContainerOptions(settings *config.Settings) docker.Options {
+	o := docker.Options{MinFree: uint64(settings.Disk.MinFree(config.EnvLinux)) * disk.GB, Memory: settings.Container.Memory,
+		Places: settings.Pools.Size(config.EnvLinux)}
+	if c := settings.Container.CPUs; c != nil {
+		o.CPUs = strconv.FormatFloat(*c, 'f', -1, 64)
+	}
+	return o
 }

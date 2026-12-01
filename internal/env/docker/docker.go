@@ -111,6 +111,10 @@ type Options struct {
 	StopGrace time.Duration
 	// Docker runs the docker CLI; nil is the real one.
 	Docker Runner
+	// Places is the containers pool's size: with CPUs not set, a job's
+	// container gets Docker's CPUs divided among them (Share), asked of
+	// Docker the first time a container is made, not before.
+	Places int
 	// MinFree is the room a job's container needs on the disk Docker keeps
 	// its containers on, in bytes: with less, Ready fails, and no instance is
 	// made (section 6). 0 doesn't ask.
@@ -129,6 +133,7 @@ type Docker struct {
 
 	mu       sync.Mutex
 	holderID string // the holder image's ID, as Ready found or built it
+	cpus     string // a container's CPUs, once known
 }
 
 var _ env.Environment = (*Docker)(nil)
@@ -138,9 +143,7 @@ func New(o Options) *Docker {
 	if o.Memory == "" {
 		o.Memory = "4g"
 	}
-	if o.CPUs == "" {
-		o.CPUs = "2"
-	}
+
 	if o.PidsLimit == 0 {
 		o.PidsLimit = 4096
 	}
@@ -157,6 +160,65 @@ func New(o Options) *Docker {
 		o.Docker = CLI{}
 	}
 	return &Docker{o: o}
+}
+
+// CPUs is how many CPUs Docker's machine has: on a Mac, Docker's own VM.
+func (d *Docker) CPUs(ctx context.Context) (int, error) {
+	out, err := d.run(ctx, "info", "--format", "{{.NCPU}}")
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("docker info gives %q for its CPUs", out)
+	}
+	return n, nil
+}
+
+// Limits is what a job's container may use, as docker run takes them: the
+// CPUs set, else the share of Docker's (asked once), else 2.
+func (d *Docker) Limits(ctx context.Context) (cpus, memory string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cpus == "" {
+		// What Docker has: a container can't be given more (docker run
+		// refuses it), set or shared.
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		n, err := d.CPUs(cctx)
+		cancel()
+		switch {
+		case err != nil:
+			// Not known now: what was set, else 2, for this container;
+			// asked again for the next.
+			return cmpOr(d.o.CPUs, "2"), d.o.Memory
+		case d.o.CPUs != "":
+			d.cpus = d.o.CPUs
+			if set, perr := strconv.ParseFloat(d.o.CPUs, 64); perr == nil && set > float64(n) {
+				d.cpus = strconv.Itoa(n)
+			}
+		case d.o.Places > 0:
+			d.cpus = Share(n, d.o.Places)
+		default:
+			d.cpus = strconv.Itoa(min(2, n))
+		}
+	}
+	return d.cpus, d.o.Memory
+}
+
+// Share is a container's CPUs when the user set none: Docker's divided among
+// the pool's places, and at least 2.
+func Share(dockerCPUs, places int) string {
+	if places < 1 {
+		places = 1
+	}
+	return strconv.Itoa(min(dockerCPUs, max(2, dockerCPUs/places)))
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // Runner runs one docker command. extraEnv reaches the docker process only
@@ -533,6 +595,7 @@ func (d *Docker) labels(handle, role string) []string {
 // container, idle. If the rule can't be put in place, nothing is left and the
 // job doesn't start.
 func (d *Docker) Create(ctx context.Context, template, handle string) (id string, err error) {
+	cpus, memory := d.Limits(ctx)
 	if !validHandle(handle) {
 		return "", fmt.Errorf("invalid handle %q", handle)
 	}
@@ -584,7 +647,7 @@ func (d *Docker) Create(ctx context.Context, template, handle string) (id string
 	// (NET_ADMIN is not given; NET_RAW is taken away), nothing of the host.
 	args = append([]string{"create", "--name", handle, "--network", "container:" + holder,
 		"--cap-drop", "NET_RAW", "--cap-drop", "NET_ADMIN", "--restart", "no",
-		"--memory", d.o.Memory, "--cpus", d.o.CPUs, "--pids-limit", fmt.Sprint(d.o.PidsLimit)},
+		"--memory", memory, "--cpus", cpus, "--pids-limit", fmt.Sprint(d.o.PidsLimit)},
 		d.labels(handle, "job")...)
 	// PID 1 is a shell that waits: it reaps what the job leaves behind, and,
 	// being PID 1, outlives the kill that ends a cancelled command.

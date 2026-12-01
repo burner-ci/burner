@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/burner-ci/burner/internal/forge"
+	"time"
 )
 
 // fakeGitHub answers the three calls of Check from a table, path to answer.
@@ -274,5 +275,110 @@ func TestSettings404IsNotNoRepo(t *testing.T) {
 		if err == nil || errors.Is(err, forge.ErrNoRepo) {
 			t.Fatalf("a setting's 404 read as a missing repo: %v", err)
 		}
+	}
+}
+
+// GitHub says when a token ends, on every answer to it: kept from an answer
+// that took the token, and from no other.
+func TestTokenExpiryRead(t *testing.T) {
+	header, status := "2026-12-06 05:00:00 UTC", http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if header != "" {
+			w.Header().Set(ExpiryHeader, header)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "t", nil }}
+	var v struct{}
+	if err := c.Get(context.Background(), "/rate_limit", &v); err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, 12, 6, 5, 0, 0, 0, time.UTC)
+	if at, ok := TokenExpires(); !ok || !at.Equal(want) {
+		t.Fatalf("%v %v", at, ok)
+	}
+	// An answer that refuses the token says nothing of it: the last word stands.
+	header, status = "", http.StatusUnauthorized
+	if err := c.Get(context.Background(), "/rate_limit", &v); !errors.Is(err, ErrToken) {
+		t.Fatalf("got %v", err)
+	}
+	if at, ok := TokenExpires(); !ok || !at.Equal(want) {
+		t.Fatalf("a refused answer changed it: %v %v", at, ok)
+	}
+	// The same day, written with an offset.
+	header, status = "2026-12-06 07:00:00 +0200", http.StatusOK
+	c.Get(context.Background(), "/rate_limit", &v)
+	if at, ok := TokenExpires(); !ok || !at.Equal(want) {
+		t.Fatalf("%v %v", at, ok)
+	}
+	// A token with no end (gh's): no date, and none kept from the one before.
+	header = ""
+	c.Get(context.Background(), "/rate_limit", &v)
+	if _, ok := TokenExpires(); ok {
+		t.Fatal("a date for a token GitHub gave none for")
+	}
+	// Another zone by name isn't read as UTC: no date.
+	header = "2026-12-06 05:00:00 PST"
+	c.Get(context.Background(), "/rate_limit", &v)
+	if at, ok := TokenExpires(); ok {
+		t.Fatalf("a date in PST read as %v", at)
+	}
+	// A date burner can't read is no date.
+	header = "next Tuesday"
+	c.Get(context.Background(), "/rate_limit", &v)
+	if _, ok := TokenExpires(); ok {
+		t.Fatal("a date read from words that aren't one")
+	}
+}
+
+// The expiry is of one token: a token that replaced it, refused or not yet
+// answered, has none of the one before; and a late answer to the one before
+// says nothing of the new one.
+func TestTokenExpiryIsOfOneToken(t *testing.T) {
+	header := "2026-12-06 05:00:00 UTC"
+	status := http.StatusOK
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		h, st := header, status
+		mu.Unlock()
+		if h != "" {
+			w.Header().Set(ExpiryHeader, h)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(st)
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	tok := "token-a"
+	c := &Client{Base: srv.URL, HTTP: srv.Client(), Token: func(context.Context) (string, error) { mu.Lock(); defer mu.Unlock(); return tok, nil }}
+	var v struct{}
+	c.Get(context.Background(), "/rate_limit", &v)
+	if _, ok := TokenExpires(); !ok {
+		t.Fatal("no date for token A")
+	}
+	// Replaced by B, which GitHub refuses: nothing of A's date stays.
+	mu.Lock()
+	tok, status = "token-b", http.StatusUnauthorized
+	mu.Unlock()
+	c.Get(context.Background(), "/rate_limit", &v)
+	if at, ok := TokenExpires(); ok {
+		t.Fatalf("token A's date %v kept for token B", at)
+	}
+	// A late answer to A, after B is in use: it says nothing of B.
+	noteExpiry(http.Header{ExpiryHeader: []string{"2026-12-02 05:00:00 UTC"}}, "token-a")
+	if at, ok := TokenExpires(); ok {
+		t.Fatalf("a late answer to token A gave B the date %v", at)
+	}
+	// B taken: its own date.
+	mu.Lock()
+	status, header = http.StatusOK, "2027-03-01 00:00:00 UTC"
+	mu.Unlock()
+	c.Get(context.Background(), "/rate_limit", &v)
+	if at, ok := TokenExpires(); !ok || at.Year() != 2027 {
+		t.Fatalf("%v %v", at, ok)
 	}
 }
