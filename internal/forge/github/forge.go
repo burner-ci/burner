@@ -192,8 +192,20 @@ func (f *Forge) DeleteQueue(ctx context.Context, r forge.Repo, id int) error {
 	return err
 }
 
+// ErrNotConfirmed is a scale set deleted that GitHub doesn't confirm is gone.
+var ErrNotConfirmed = errors.New("deleted, and not confirmed gone")
+
+// confirmTries and confirmWait: how long RemoveQueue asks GitHub whether a
+// scale set it deleted is gone. Asked on 2026-12-01, a deleted scale set was
+// gone by its name at once (0.2s), and stayed gone.
+var confirmTries, confirmWait = 5, time.Second
+
 // RemoveQueue deletes the repository's scale set of that name, if there is
-// one, and the runners still registered on it (burner down).
+// one, and the runners still registered on it (burner down, burner remove),
+// then asks GitHub by its name whether it is gone: an error wrapping
+// ErrNotConfirmed when GitHub still lists it or can't be asked. By its ID,
+// GitHub answers alike for a scale set deleted and one that never was, so the
+// name is what is asked.
 func (f *Forge) RemoveQueue(ctx context.Context, r forge.Repo, name string) (found bool, err error) {
 	sc, err := f.scaleset(ctx, r)
 	if err != nil {
@@ -206,7 +218,29 @@ func (f *Forge) RemoveQueue(ctx context.Context, r forge.Repo, name string) (fou
 	if ss == nil {
 		return false, nil
 	}
-	return true, f.DeleteQueue(ctx, r, ss.ID)
+	if err := f.DeleteQueue(ctx, r, ss.ID); err != nil {
+		return true, err
+	}
+	var last error
+	for i := range confirmTries {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return true, fmt.Errorf("%w: %v", ErrNotConfirmed, ctx.Err())
+			case <-time.After(confirmWait):
+			}
+		}
+		again, err := sc.GetRunnerScaleSet(ctx, 1, name)
+		switch {
+		case err != nil:
+			last = fmt.Errorf("GitHub couldn't be asked whether it is gone: %v", err)
+		case again != nil:
+			last = fmt.Errorf("GitHub still lists it (as scale set %d)", again.ID)
+		default:
+			return true, nil
+		}
+	}
+	return true, fmt.Errorf("%w: %v", ErrNotConfirmed, last)
 }
 
 // NewRunner asks GitHub for a one-job runner on a scale set.

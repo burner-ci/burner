@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/burner-ci/burner/internal/api"
+	"github.com/burner-ci/burner/internal/config"
 	"github.com/burner-ci/burner/internal/engine"
+	"github.com/burner-ci/burner/internal/fsys"
 	"github.com/burner-ci/burner/internal/ledger"
 	"github.com/burner-ci/burner/internal/service"
 )
@@ -275,14 +277,17 @@ func TestDown(t *testing.T) {
 	r.serve(running0("launchd", thisSum))
 	r.ledger = []ledger.Attempt{{Handle: "burner-linux-owed", Repo: "octo/demo", Settling: true, Tries: 1, LastError: "Docker doesn't answer"}}
 	forgot := false
-	r.d.Host.Forget = func(context.Context) ([]string, error) {
+	r.d.Host.Forget = func(_ context.Context, only *config.Repo) ([]string, error) {
+		if only != nil {
+			t.Error("down forgets every repository")
+		}
 		if r.m.removed == 0 {
 			t.Error("GitHub's scale set removed while burner may still listen on it")
 		}
 		forgot = true
-		return []string{"the scale set burner-linux-m1 of octo/demo"}, nil
+		return []string{"Removed from GitHub: the scale set burner-linux-m1 of octo/demo; GitHub no longer lists it."}, nil
 	}
-	if code := r.run("down"); code != 0 || r.m.removed != 1 || !forgot || !strings.Contains(r.out.String(), "Removed from GitHub: the scale set burner-linux-m1 of octo/demo.") {
+	if code := r.run("down"); code != 0 || r.m.removed != 1 || !forgot || !strings.Contains(r.out.String(), "Removed from GitHub: the scale set burner-linux-m1 of octo/demo; GitHub no longer lists it.") {
 		t.Fatalf("%d %d %s%s", code, r.m.removed, r.out, r.errOut)
 	}
 	o := r.out.String()
@@ -433,13 +438,16 @@ func TestServiceOfAnotherStateFolder(t *testing.T) {
 	}
 	// down leaves the service alone, and removes this burner's scale sets.
 	forgot := false
-	r.d.Host.Forget = func(context.Context) ([]string, error) {
+	r.d.Host.Forget = func(_ context.Context, only *config.Repo) ([]string, error) {
+		if only != nil {
+			t.Error("down forgets every repository")
+		}
 		forgot = true
-		return []string{"the scale set burner-linux-test-1a2b of octo/demo"}, nil
+		return []string{"Removed from GitHub: the scale set burner-linux-test-1a2b of octo/demo; GitHub no longer lists it."}, nil
 	}
 	r.out.Reset()
 	if code := r.run("down"); code != 0 || !forgot || !strings.Contains(r.out.String(), "it is left alone") ||
-		!strings.Contains(r.out.String(), "Removed from GitHub: the scale set burner-linux-test-1a2b of octo/demo.") ||
+		!strings.Contains(r.out.String(), "Removed from GitHub: the scale set burner-linux-test-1a2b of octo/demo; GitHub no longer lists it.") ||
 		!strings.Contains(r.out.String(), "The ledger holds nothing") ||
 		!strings.Contains(r.out.String(), "keep them while it serves") {
 		t.Fatalf("down: %d %s%s", code, r.out, r.errOut)
@@ -477,5 +485,39 @@ func TestServiceFileOldOrUnreadable(t *testing.T) {
 		if other, ok := otherService(r.d); !ok || !strings.Contains(other, "can't be read") {
 			t.Fatal(other, ok)
 		}
+	}
+}
+
+// remove takes the repository's scale sets off GitHub when no burner runs
+// here; with one running, it says the restart will, and doesn't delete them
+// under it.
+func TestRemoveUnregisters(t *testing.T) {
+	r := newHostRig(t)
+	r.d.ConfigDir, r.d.FS = filepath.Join(r.dir, "config"), fsys.OS{}
+	add := func() {
+		config.UpdateServed(r.d.FS, r.d.ConfigDir, func(s *config.Served) error {
+			s.Repos = []config.Repo{{Name: "octo/demo", ID: 10, Forge: "github", Envs: []string{"linux"}}}
+			return nil
+		})
+	}
+	var forgot []string
+	r.d.Host.Forget = func(_ context.Context, only *config.Repo) ([]string, error) {
+		if only == nil {
+			t.Fatal("remove forgets one repository")
+		}
+		forgot = append(forgot, only.Name)
+		return []string{"Removed from GitHub: the scale set burner-linux-m of octo/demo; GitHub no longer lists it."}, nil
+	}
+	add()
+	if code := r.run("remove", "--id", "10"); code != 0 || len(forgot) != 1 ||
+		!strings.Contains(r.out.String(), "GitHub no longer lists it") {
+		t.Fatalf("%d %v %s%s", code, forgot, r.out, r.errOut)
+	}
+	add()
+	r.serve(running0("launchd", thisSum))
+	r.out.Reset()
+	if code := r.run("remove", "--id", "10"); code != 0 || len(forgot) != 1 ||
+		!strings.Contains(r.out.String(), "serves it until it starts again: burner up restarts it") {
+		t.Fatalf("%d %v %s%s", code, forgot, r.out, r.errOut)
 	}
 }

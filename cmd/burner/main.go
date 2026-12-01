@@ -183,31 +183,15 @@ func host(configDir, stateDir string) cli.Host {
 		ConfigSum: func() string { return serve.ConfigSum(configDir) },
 		StopTotal: func(name string) time.Duration { return serve.StopBudget(name).Total() },
 		Kept:      func(ctx context.Context) []string { return serve.Kept(ctx, stateDir) },
-		Forget: func(ctx context.Context) ([]string, error) {
-			b, err := os.ReadFile(filepath.Join(stateDir, "machine"))
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, nil // burner never ran here: nothing registered
-			} else if err != nil {
-				return nil, err
-			}
-			served, err := config.LoadServed(fsys.OS{}, configDir)
-			if err != nil {
-				return nil, err
-			}
-			machine := strings.TrimSpace(string(b))
-			f := github.NewForge()
-			var gone []string
-			var errs []error
-			for _, t := range serve.Targets(served, machine, runtime.GOOS, runtime.GOARCH, io.Discard) {
-				found, err := f.RemoveQueue(ctx, t.Repo, t.Queue)
-				switch {
-				case err != nil:
-					errs = append(errs, err)
-				case found:
-					gone = append(gone, fmt.Sprintf("the scale set %s of %s", t.Queue, t.Repo))
+		Forget: func(ctx context.Context, only *config.Repo) ([]string, error) {
+			results, err := serve.Forget(ctx, github.NewForge(), configDir, stateDir, only, runtime.GOOS, runtime.GOARCH)
+			var lines []string
+			for _, u := range results {
+				if u.Found || !u.Gone() {
+					lines = append(lines, u.Words())
 				}
 			}
-			return gone, errors.Join(errs...)
+			return lines, err
 		},
 		Self: sync.OnceValue(func() string {
 			p, err := self()

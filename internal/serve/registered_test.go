@@ -1,0 +1,139 @@
+package serve
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/burner-ci/burner/internal/config"
+	"github.com/burner-ci/burner/internal/forge"
+	"github.com/burner-ci/burner/internal/forge/github"
+	"github.com/burner-ci/burner/internal/fsys"
+)
+
+// fakeRemover is GitHub's scale sets by name; notGone names those GitHub
+// still lists after a delete.
+type fakeRemover struct {
+	sets    map[string]bool // "owner/name queue"
+	notGone map[string]bool
+	asked   []string
+}
+
+func (f *fakeRemover) RemoveQueue(_ context.Context, r forge.Repo, name string) (bool, error) {
+	k := r.String() + " " + name
+	f.asked = append(f.asked, k)
+	if !f.sets[k] {
+		return false, nil
+	}
+	if f.notGone[k] {
+		return true, fmt.Errorf("%w: GitHub still lists it", github.ErrNotConfirmed)
+	}
+	delete(f.sets, k)
+	return true, nil
+}
+
+func writeServed(t *testing.T, dir string, repos ...config.Repo) {
+	t.Helper()
+	err := config.UpdateServed(fsys.OS{}, dir, func(s *config.Served) error {
+		s.Repos = repos
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A scale set of a repository no longer in the config is removed when burner
+// starts, and the list then names what is served now.
+func TestStartRemovesWhatIsNoLongerServed(t *testing.T) {
+	state := t.TempDir()
+	SaveRegistered(state, []Registration{{"octo/old", "burner-linux-m"}, {"octo/demo", "burner-linux-m"}})
+	f := &fakeRemover{sets: map[string]bool{"octo/old burner-linux-m": true, "octo/demo burner-linux-m": true}}
+	var log strings.Builder
+	cur := []Registration{{"octo/demo", "burner-linux-m"}}
+	if err := settleRegistered(context.Background(), f, state, cur, printer{&log}); err != nil {
+		t.Fatal(err)
+	}
+	if f.sets["octo/old burner-linux-m"] || !f.sets["octo/demo burner-linux-m"] {
+		t.Fatal(f.sets)
+	}
+	if !strings.Contains(log.String(), "Removed from GitHub: the scale set burner-linux-m of octo/old; GitHub no longer lists it.") {
+		t.Fatal(log.String())
+	}
+	got, _ := LoadRegistered(state)
+	if len(got) != 1 || got[0] != cur[0] {
+		t.Fatal(got)
+	}
+	// One GitHub still lists stays on the list, to be asked again.
+	SaveRegistered(state, []Registration{{"octo/old", "burner-linux-m"}})
+	f.sets["octo/old burner-linux-m"] = true
+	f.notGone = map[string]bool{"octo/old burner-linux-m": true}
+	settleRegistered(context.Background(), f, state, cur, printer{&log})
+	if got, _ := LoadRegistered(state); len(got) != 2 {
+		t.Fatal(got)
+	}
+}
+
+type printer struct{ b *strings.Builder }
+
+func (p printer) Printf(f string, a ...any) { fmt.Fprintf(p.b, f+"\n", a...) }
+
+// Forget takes off this machine's scale sets of the repositories served and
+// of the list, each environment's, and says whether GitHub confirmed each.
+func TestForget(t *testing.T) {
+	cfg, state := t.TempDir(), t.TempDir()
+	if r, err := Forget(context.Background(), &fakeRemover{}, cfg, state, nil, "darwin", "arm64"); r != nil || err != nil {
+		t.Fatal("burner never ran here:", r, err)
+	}
+	os.WriteFile(filepath.Join(state, "machine"), []byte("m\n"), 0o600)
+	writeServed(t, cfg, config.Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux", "macos"}})
+	SaveRegistered(state, []Registration{{"octo/gone", "burner-linux-m"}})
+	f := &fakeRemover{sets: map[string]bool{"octo/demo burner-linux-m": true, "octo/demo burner-macos-m": true,
+		"octo/gone burner-linux-m": true}, notGone: map[string]bool{"octo/demo burner-macos-m": true}}
+	res, err := Forget(context.Background(), f, cfg, state, nil, "darwin", "arm64")
+	if err != nil || len(res) != 3 {
+		t.Fatal(res, err)
+	}
+	var words []string
+	for _, u := range res {
+		words = append(words, u.Words())
+	}
+	all := strings.Join(words, "\n")
+	for _, w := range []string{
+		"Removed from GitHub: the scale set burner-linux-m of octo/gone; GitHub no longer lists it.",
+		"Removed from GitHub: the scale set burner-linux-m of octo/demo; GitHub no longer lists it.",
+		"Deleted on GitHub, not confirmed: the scale set burner-macos-m of octo/demo",
+	} {
+		if !strings.Contains(all, w) {
+			t.Fatalf("%q not in:\n%s", w, all)
+		}
+	}
+	// The list keeps only what isn't confirmed gone.
+	if got, _ := LoadRegistered(state); len(got) != 0 {
+		t.Fatal("not listed before, and not confirmed: burner down asks again by the config", got)
+	}
+	// Only one repository: the others' scale sets stay.
+	f = &fakeRemover{sets: map[string]bool{"octo/demo burner-linux-m": true, "octo/other burner-linux-m": true}}
+	SaveRegistered(state, []Registration{{"octo/other", "burner-linux-m"}, {"octo/demo", "burner-linux-m"}})
+	only := config.Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux"}}
+	if _, err := Forget(context.Background(), f, cfg, state, &only, "linux", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	if f.sets["octo/demo burner-linux-m"] || !f.sets["octo/other burner-linux-m"] {
+		t.Fatal(f.sets)
+	}
+	if got, _ := LoadRegistered(state); len(got) != 1 || got[0].Repo != "octo/other" {
+		t.Fatal(got)
+	}
+}
+
+func TestWordsOfAnError(t *testing.T) {
+	u := Unregistered{Registration: Registration{"octo/demo", "q"}, Found: true, Err: errors.New("GitHub answers 502")}
+	if w := u.Words(); !strings.HasPrefix(w, "Not removed from GitHub: the scale set q of octo/demo: GitHub answers 502.") {
+		t.Fatal(w)
+	}
+}

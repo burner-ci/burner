@@ -40,6 +40,7 @@ type standIn struct {
 	hangAck        chan struct{} // set: every ack waits for it
 	ackWaits       int
 	lookupFails    bool          // a lookup by name answers 500
+	keepDeleted    bool          // a scale set deleted answers 204 and stays listed
 	repoHidden     bool          // the credential no longer sees the repo: its registration token is 404
 	hangLookup     chan struct{} // set: a lookup of a scale set by name waits for it
 	assignedPoll   int           // the index in capacities of the poll that told a job assigned, plus one
@@ -198,7 +199,9 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 			}
 			json.NewEncoder(w).Encode(ss)
 		case r.Method == http.MethodDelete:
-			delete(s.sets, id)
+			if !s.keepDeleted {
+				delete(s.sets, id)
+			}
 			w.WriteHeader(204)
 		}
 	case len(parts) >= 5 && parts[4] == "sessions":
@@ -754,5 +757,32 @@ func TestUntoldMessageNotAcknowledged(t *testing.T) {
 	nextKind(t, ev2, forge.EventJobAssigned)
 	if e := nextKind(t, ev2, forge.EventStats); e.Fresh {
 		t.Fatal("a message's counts marked fresh")
+	}
+}
+
+// RemoveQueue asks GitHub, by the name, whether the scale set it deleted is
+// gone; one GitHub still lists is said not confirmed.
+func TestRemoveQueueConfirmsGone(t *testing.T) {
+	s := newStandIn(t)
+	f := s.forge()
+	ctx := context.Background()
+	if _, err := f.Queue(ctx, demo, "burner-linux-m", []string{"burner-linux"}); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := f.RemoveQueue(ctx, demo, "burner-linux-m"); !found || err != nil {
+		t.Fatal(found, err)
+	}
+	if found, err := f.RemoveQueue(ctx, demo, "burner-linux-m"); found || err != nil {
+		t.Fatal("gone already:", found, err)
+	}
+	defer func(n int, w time.Duration) { confirmTries, confirmWait = n, w }(confirmTries, confirmWait)
+	confirmTries, confirmWait = 3, time.Millisecond
+	f.Queue(ctx, demo, "burner-linux-k", []string{"burner-linux"})
+	s.mu.Lock()
+	s.keepDeleted = true
+	s.mu.Unlock()
+	found, err := f.RemoveQueue(ctx, demo, "burner-linux-k")
+	if !found || !errors.Is(err, ErrNotConfirmed) || !strings.Contains(err.Error(), "still lists it") {
+		t.Fatal(found, err)
 	}
 }
