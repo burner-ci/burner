@@ -420,3 +420,31 @@ func TestOtherBurnerAnswers(t *testing.T) {
 		t.Fatalf("%d %s", code, r.errOut)
 	}
 }
+
+// A service installed for another state folder isn't this burner's: up and
+// down refuse and change nothing, status and doctor say whose it is.
+func TestServiceOfAnotherStateFolder(t *testing.T) {
+	r := newHostRig(t)
+	r.d.Host.StateDir = "/tmp/test-state/burner"
+	os.WriteFile(r.m.file, []byte("<key>"+service.StateEnv+"</key>\n\t\t<string>/Users/you/.local/state/burner</string>"), 0o644)
+	r.m.state = service.State{Installed: true, Loaded: true, Running: true, PID: 999999, Detail: "launchd: running"}
+	for _, cmd := range []string{"up", "down"} {
+		r.out.Reset()
+		r.errOut.Reset()
+		if code := r.run(cmd); code != 1 || !strings.Contains(r.errOut.String(), "installed for another state folder (/Users/you/.local/state/burner)") {
+			t.Fatalf("%s: %d %s%s", cmd, code, r.out, r.errOut)
+		}
+	}
+	if r.m.removed != 0 || len(r.m.installed) != 0 {
+		t.Fatal("the other folder's service was changed")
+	}
+	c := serviceCheck(context.Background(), r.d, nil)
+	if !c.OK || !strings.Contains(c.Detail, "not this burner's (/tmp/test-state/burner)") || strings.Contains(c.Detail, "doesn't answer") {
+		t.Fatalf("%+v", c)
+	}
+	// Its own folder: as before.
+	r.d.Host.StateDir = "/Users/you/.local/state/burner/"
+	if _, other := otherService(r.d); other {
+		t.Fatal("its own folder taken for another")
+	}
+}

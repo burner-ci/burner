@@ -179,6 +179,7 @@ func host(configDir, stateDir string) cli.Host {
 	m := service.Default(stateDir)
 	h := cli.Host{
 		Manager:   m,
+		StateDir:  stateDir,
 		ConfigSum: func() string { return serve.ConfigSum(configDir) },
 		StopTotal: func(name string) time.Duration { return serve.StopBudget(name).Total() },
 		Kept:      func(ctx context.Context) []string { return serve.Kept(ctx, stateDir) },
@@ -245,7 +246,7 @@ func host(configDir, stateDir string) cli.Host {
 			return service.Spec{}, fmt.Errorf("this burner (%s) is a go run build, which goes away: install it (go install, "+
 				"or a release) and run burner up with that one", p)
 		}
-		env := map[string]string{serve.ServiceEnv: m.Name()}
+		env := map[string]string{serve.ServiceEnv: m.Name(), service.StateEnv: stateDir}
 		// The folders burner uses here, if this shell moved them.
 		for _, k := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
 			if v := os.Getenv(k); v != "" && filepath.IsAbs(v) {

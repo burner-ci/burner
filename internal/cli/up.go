@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -21,6 +22,9 @@ import (
 type Host struct {
 	// Manager is the system's service manager; nil where burner knows none.
 	Manager service.Manager
+	// StateDir is this burner's state folder: a service installed for
+	// another isn't this burner's to change or report on.
+	StateDir string
 	// Spec is what up installs: this binary, burner run.
 	Spec func() (service.Spec, error)
 	// Self is this binary's SHA-256; ConfigSum the config's now.
@@ -61,6 +65,9 @@ func up(ctx context.Context, args []string, d Deps) error {
 	m := h.Manager
 	if m == nil {
 		return errors.New("burner knows no service manager here (launchd on macOS, systemd on Linux): use burner run")
+	}
+	if other, ok := otherService(d); ok {
+		return errOther(m, other, h.StateDir)
 	}
 	sp, err := h.Spec()
 	if err != nil {
@@ -230,6 +237,9 @@ func down(ctx context.Context, args []string, d Deps) error {
 	if m == nil {
 		return errors.New("burner knows no service manager here (launchd on macOS, systemd on Linux)")
 	}
+	if other, ok := otherService(d); ok {
+		return errOther(m, other, d.Host.StateDir)
+	}
 	s, aerr := serviceStatus(ctx, d)
 	if aerr != nil && !errors.Is(aerr, api.ErrNotRunning) && wait {
 		// Without an answer, burner can't be asked to let its jobs finish:
@@ -347,6 +357,15 @@ func serviceCheck(ctx context.Context, d Deps, s *api.Status) api.Check {
 		c.OK, c.Detail = true, "no service manager burner knows here: burner run only"
 		return c
 	}
+	if other, ok := otherService(d); ok {
+		c.OK = true
+		c.Detail = fmt.Sprintf("%s %s is installed for another state folder (%s), not this burner's (%s): it isn't this one's to "+
+			"start or stop; this one runs in the foreground (burner run)", m.Name(), m.Label(), other, d.Host.StateDir)
+		if s != nil {
+			c.Detail = fmt.Sprintf("burner runs in the foreground (process %d); ", s.PID) + c.Detail
+		}
+		return c
+	}
 	st, err := m.State(ctx)
 	switch {
 	case err != nil:
@@ -418,4 +437,28 @@ func lastWords(path string, n int) string {
 func printService(ctx context.Context, w io.Writer, d Deps) {
 	c := serviceCheck(ctx, d, nil)
 	fmt.Fprintf(w, "The service: %s.\n", c.Detail)
+}
+
+// otherService is the state folder of a service installed here for another
+// burner than this one (another state folder), and whether there is one.
+func otherService(d Deps) (string, bool) {
+	m := d.Host.Manager
+	if m == nil || d.Host.StateDir == "" {
+		return "", false
+	}
+	content, err := os.ReadFile(m.File())
+	if err != nil {
+		return "", false
+	}
+	served := service.ServedState(content)
+	if served == "" || filepath.Clean(served) == filepath.Clean(d.Host.StateDir) {
+		return "", false
+	}
+	return served, true
+}
+
+func errOther(m service.Manager, other, mine string) error {
+	return fmt.Errorf("%s %s is installed for another state folder (%s), and this burner's is %s: nothing is changed. That "+
+		"service is changed by a burner with its folder (the shell's XDG_STATE_HOME as it was at its burner up); this one "+
+		"runs in the foreground: burner run", m.Name(), m.Label(), other, mine)
 }
