@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,7 +32,52 @@ import (
 	"github.com/burner-ci/burner/internal/token"
 )
 
-var version = "dev"
+// What the build is: set by the release (GoReleaser's ldflags). A build
+// without them takes the commit and its time from Go's build information.
+var (
+	version = "dev"
+	commit  = ""
+	date    = ""
+)
+
+// buildWords is the version, the commit and the build date, as burner
+// version prints them.
+func buildWords() string {
+	c, d := commit, date
+	if bi, ok := debug.ReadBuildInfo(); ok && c == "" {
+		dirty := false
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				c = s.Value
+			case "vcs.time":
+				d = s.Value
+			case "vcs.modified":
+				dirty = s.Value == "true"
+			}
+		}
+		if len(c) > 7 {
+			c = c[:7]
+		}
+		if c != "" && dirty {
+			c += ", with changes not committed"
+		}
+	}
+	return describe(version, c, d)
+}
+
+func describe(version, commit, date string) string {
+	switch {
+	case commit == "":
+		return version
+	case date == "":
+		return fmt.Sprintf("%s (commit %s)", version, commit)
+	}
+	if t, err := time.Parse(time.RFC3339, date); err == nil {
+		date = t.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return fmt.Sprintf("%s (commit %s, built %s)", version, commit, date)
+}
 
 func main() {
 	// A closed terminal ends a command as Ctrl-C does: what it had under way
@@ -62,9 +108,9 @@ func main() {
 		GOARCH:    runtime.GOARCH,
 		Stdout:    os.Stdout,
 		Stderr:    os.Stderr,
-		Version:   version,
+		Version:   buildWords(),
 		Serve: func(ctx context.Context) error {
-			return serve.Run(ctx, serve.Options{ConfigDir: dir, StateDir: state, Out: os.Stdout, Version: version})
+			return serve.Run(ctx, serve.Options{ConfigDir: dir, StateDir: state, Out: os.Stdout, Version: buildWords()})
 		},
 		Service:    local(dir, state),
 		Host:       host(dir, state),
@@ -248,7 +294,26 @@ func self() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.EvalSymlinks(p)
+	p, err = filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
+	}
+	return brewLink(p), nil
+}
+
+// brewLink is Homebrew's link to a binary it installed, when p is one: the
+// service names <prefix>/bin/burner, which brew upgrade points at the new
+// version, not the version's own folder, which brew upgrade deletes.
+func brewLink(p string) string {
+	for _, room := range []string{"/Caskroom/", "/Cellar/"} {
+		if i := strings.Index(p, room); i > 0 {
+			link := filepath.Join(p[:i], "bin", filepath.Base(p))
+			if r, err := filepath.EvalSymlinks(link); err == nil && r == p {
+				return link
+			}
+		}
+	}
+	return p
 }
 
 // originRemote asks git for the origin of the checkout we're in.

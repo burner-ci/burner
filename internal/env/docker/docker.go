@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -382,14 +383,28 @@ var idRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func holderName(h string) string { return h + "-holder" }
 
-// HolderImage is the holder's image, built once from AlpineRef with the
-// firewall tool, and named for what it was built from.
+// HolderRef is the holder's image as the project publishes it, by digest:
+// every burner runs the same holder, and Docker checks what it pulls against
+// the digest. Empty until the image is first published; a burner built so
+// builds the image itself from holderDockerfile, and the release workflow
+// refuses to release it.
+const HolderRef = ""
+
+// HolderImage is the holder's image: HolderRef, or, without one, the image
+// built here from holderDockerfile and named for its text.
 func HolderImage() string {
+	if HolderRef != "" {
+		return HolderRef
+	}
 	sum := sha256.Sum256([]byte(holderDockerfile))
 	return "burner-holder:" + hex.EncodeToString(sum[:])[:12]
 }
 
-const holderDockerfile = "FROM " + AlpineRef + "\nRUN apk add --no-cache iptables\n"
+// holderDockerfile is the image's recipe, the one the project's image is
+// built from.
+//
+//go:embed holder.Dockerfile
+var holderDockerfile string
 
 // Profile says what a linux container is.
 func (d *Docker) Profile(template string) (env.Profile, error) {
@@ -451,11 +466,17 @@ func (d *Docker) Ready(ctx context.Context, template string) error {
 		if !notFound(err, "image", HolderImage()) {
 			return err
 		}
-		var out bytes.Buffer
-		errOut := &tail{max: 4096}
-		if err := d.o.Docker.Run(ctx, []string{"build", "--quiet", "--label", LabelImage + "=holder",
-			"--tag", HolderImage(), "-"}, nil, strings.NewReader(holderDockerfile), &out, errOut); err != nil {
-			return fmt.Errorf("the firewall holder's image can't be built: %v: %s", err, strings.TrimSpace(errOut.String()))
+		if HolderRef != "" {
+			if _, err := d.run(ctx, "pull", "--quiet", HolderRef); err != nil {
+				return fmt.Errorf("the firewall holder's image %s can't be had: %w", HolderRef, err)
+			}
+		} else {
+			var out bytes.Buffer
+			errOut := &tail{max: 4096}
+			if err := d.o.Docker.Run(ctx, []string{"build", "--quiet", "--label", LabelImage + "=holder",
+				"--tag", HolderImage(), "-"}, nil, strings.NewReader(holderDockerfile), &out, errOut); err != nil {
+				return fmt.Errorf("the firewall holder's image can't be built: %v: %s", err, strings.TrimSpace(errOut.String()))
+			}
 		}
 		if _, err := d.holder(ctx); err != nil {
 			return err

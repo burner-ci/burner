@@ -52,7 +52,7 @@ func LoadRegistered(stateDir string) ([]Registration, error) {
 
 // SaveRegistered writes the list, each scale set once.
 func SaveRegistered(stateDir string, regs []Registration) error {
-	b, err := json.MarshalIndent(Merge(regs), "", "  ")
+	b, err := json.MarshalIndent(append([]Registration{}, Merge(regs)...), "", "  ")
 	if err != nil {
 		return err
 	}
