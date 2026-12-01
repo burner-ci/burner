@@ -66,15 +66,16 @@ changes nothing: run `burner up` again once the job has ended. `burner status` s
 
 ```sh
 burner down            # stops the service, removes it and this machine's scale sets on GitHub
-burner token remove    # if you set one
+burner token remove    # on a Mac, if you set one (on Linux it is in ~/.config/burner, removed below)
 rm -r ~/.config/burner ~/.local/state/burner
 rm ~/.local/bin/burner # or brew uninstall burner, once released
+docker image rm …      # the two commands burner down printed
 ```
 
-`burner down` prints what it keeps, with the command that removes each: the runner image (about 1.8 GB), the
-network rule's image (about 23 MB) and, on a Mac with VM jobs, the runner's files for VMs (about 260 MB; removed
-with the state folder above). Remove the two images with the `docker image rm` commands it prints, unless something
-else of yours uses GitHub's runner image.
+`burner down` prints each scale set it removed from GitHub, and what it keeps on the machine, with the command that
+removes each: the runner image (about 1.8 GB), the network rule's image (about 23 MB) and, on a Mac with VM jobs,
+the runner's files for VMs (about 260 MB, in the state folder). Keep the runner image if something else of yours
+uses it.
 
 What may stay on GitHub: the scale sets of a burner stopped in the foreground (`burner run`, then Ctrl-C), and of a
 repository removed with `burner remove`. They are idle: no runner, no job. `burner down` removes this machine's

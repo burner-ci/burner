@@ -143,7 +143,7 @@ A burner with other `XDG_CONFIG_HOME` and `XDG_STATE_HOME` keeps its own reposit
 ```sh
 export XDG_CONFIG_HOME=/tmp/test/config XDG_STATE_HOME=/tmp/test/state
 burner add octo/demo
-burner run            # in the foreground; Ctrl-C stops it
+burner run            # in the foreground; Ctrl-C (or kill -INT) stops it
 burner down           # afterwards: removes its scale sets from GitHub
 ```
 
@@ -154,4 +154,5 @@ burner down           # afterwards: removes its scale sets from GitHub
   on Linux each config folder has its own. With none set, both use gh's.
 - `gh` reads its own sign-in from `XDG_CONFIG_HOME` too, so in that shell `gh` isn't signed in (run it in
   another shell); burner itself still finds gh's token.
-- The state folder is made by `burner run`, not by `burner add`.
+- The state folder is made by `burner run`, not by `burner add`. Its `machine` file holds a name of its own, so
+  the second burner's scale sets don't share the service's names.

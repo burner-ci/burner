@@ -249,6 +249,7 @@ func down(ctx context.Context, args []string, d Deps) error {
 		fmt.Fprintf(d.Stdout, "%s %s is installed for another state folder (%s), not this burner's: it is left alone.\n",
 			m.Name(), m.Label(), other)
 		forget(ctx, d)
+		printLedger(d)
 		return nil
 	}
 	s, aerr := serviceStatus(ctx, d)
@@ -323,6 +324,12 @@ func down(ctx context.Context, args []string, d Deps) error {
 	}
 	fmt.Fprintf(d.Stdout, "burner is down: %s %s removed.\n", m.Name(), m.Label())
 	forget(ctx, d)
+	printLedger(d)
+	return nil
+}
+
+// printLedger says what the ledger still owes, or that it owes nothing.
+func printLedger(d Deps) {
 	attempts, _, lerr := d.Service.Ledger()
 	switch {
 	case lerr != nil:
@@ -332,7 +339,6 @@ func down(ctx context.Context, args []string, d Deps) error {
 	default:
 		printAttempts(d.Stdout, attempts, "Still owed in the ledger (settled when burner next starts):")
 	}
-	return nil
 }
 
 // forget removes what burner registered with GitHub for this machine: with

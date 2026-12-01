@@ -83,9 +83,9 @@ $ burner token set < token.txt
 Kept. burner uses it from now on, before gh's; 'burner doctor' checks that GitHub takes it. A running burner uses it from its next call to GitHub.
 ```
 
-Run `burner token set` with no file and it asks for the token without showing it. If the token has an end date
-within a week, `burner doctor` then says so on its `attention` line, marked `NO`: the token works, and that is
-the reminder to make another before it ends.
+It reads the token from standard input: a file, a pipe, or, with neither, a prompt that doesn't show what you type.
+A token with an end date within a week works, and once burner runs (step 4) `status` and `doctor` show a `token`
+item for it: the reminder to make another before it ends.
 
 ## 3. Serve a repository
 
@@ -157,6 +157,8 @@ Needs you:
   token (since 2026-11-30 22:37:17): burner's GitHub token (the one set with burner token set) expires on 6 December 2026, in 5 days: from then GitHub refuses it, and burner's jobs wait
     remedy: make a new fine-grained token with the same access (Administration, read and write, on the repositories served) and give it to burner: burner token set, which reads it from standard input; burner doctor then checks it
 ```
+
+The CPUs depend on your machine ([Configuration](configuration.md#container)).
 
 The "Needs you" item is there because that token ends in five days; a token without an end date, or gh's, gives
 none. Once the job is over:
