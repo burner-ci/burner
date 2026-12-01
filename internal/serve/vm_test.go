@@ -211,8 +211,12 @@ func TestPools(t *testing.T) {
 	if len(ps) != 3 || ps[0].Name != "containers" || ps[1].Name != "linux-vm" || ps[1].Used != 1 || ps[2].Name != "macos" || ps[2].Size != 1 {
 		t.Fatalf("%+v", ps)
 	}
-	if ps := pools(settings, &config.Served{}, func(string) (int, error) { return 0, nil }); len(ps) != 1 {
-		t.Fatalf("%+v", ps)
+	if ps := pools(settings, &config.Served{}, func(string) (int, error) { return 0, nil }); len(ps) != 0 {
+		t.Fatalf("pools listed with nothing served: %+v", ps)
+	}
+	vmOnly := &config.Served{Repos: []config.Repo{{Name: "o/r", Envs: []string{"linux-vm"}}}}
+	if ps := pools(settings, vmOnly, func(string) (int, error) { return 0, nil }); len(ps) != 1 || ps[0].Name != "linux-vm" {
+		t.Fatalf("a VM-only machine: %+v", ps)
 	}
 	if poolSize(settings, "macos") != 1 || poolSize(settings, "containers") != 2 || poolSize(settings, "nope") != 0 {
 		t.Fatal("pool sizes")

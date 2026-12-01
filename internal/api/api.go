@@ -47,6 +47,10 @@ type Status struct {
 	ConfigSum string    `json:"config_sum,omitempty"` // config.toml and repos.toml's, as read at start
 	Service   string    `json:"service,omitempty"`    // "launchd", "systemd", or "" in the foreground
 	Token     string    `json:"token,omitempty"`      // where the token used last came from: never the token
+	// ContainerCPUs and ContainerMemory are what a job's container gets,
+	// once known (the CPUs are asked of Docker when a container is made).
+	ContainerCPUs   string `json:"container_cpus,omitempty"`
+	ContainerMemory string `json:"container_memory,omitempty"`
 	// TokenExpires is when that token expires, when GitHub says so.
 	TokenExpires time.Time            `json:"token_expires,omitzero"`
 	Draining     bool                 `json:"draining,omitempty"` // taking no new job: it stops once those under way end

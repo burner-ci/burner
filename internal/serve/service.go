@@ -168,6 +168,9 @@ func (s *service) Status() api.Status {
 	st.Attempts, _ = s.l.Attempts()
 	st.History, _, _ = s.l.History(10)
 	st.Pools = pools(s.settings, s.served, s.l.PoolUsage)
+	if s.d != nil && s.eng.Template(config.EnvLinux) != "" {
+		st.ContainerCPUs, st.ContainerMemory = s.d.KnownLimits()
+	}
 	return st
 }
 
@@ -233,7 +236,7 @@ func pools(settings *config.Settings, served *config.Served, usage func(string) 
 	var out []api.Pool
 	for _, e := range config.Envs {
 		used, _ := usage(config.PoolOf(e))
-		inUse := e == config.EnvLinux || used > 0
+		inUse := used > 0
 		for _, r := range served.Repos {
 			inUse = inUse || slices.Contains(r.Envs, e)
 		}

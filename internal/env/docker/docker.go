@@ -179,29 +179,44 @@ func (d *Docker) CPUs(ctx context.Context) (int, error) {
 // CPUs set, else the share of Docker's (asked once), else 2.
 func (d *Docker) Limits(ctx context.Context) (cpus, memory string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.cpus == "" {
-		// What Docker has: a container can't be given more (docker run
-		// refuses it), set or shared.
-		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		n, err := d.CPUs(cctx)
-		cancel()
-		switch {
-		case err != nil:
-			// Not known now: what was set, else 2, for this container;
-			// asked again for the next.
-			return cmpOr(d.o.CPUs, "2"), d.o.Memory
-		case d.o.CPUs != "":
-			d.cpus = d.o.CPUs
-			if set, perr := strconv.ParseFloat(d.o.CPUs, 64); perr == nil && set > float64(n) {
-				d.cpus = strconv.Itoa(n)
-			}
-		case d.o.Places > 0:
-			d.cpus = Share(n, d.o.Places)
-		default:
-			d.cpus = strconv.Itoa(min(2, n))
-		}
+	known := d.cpus
+	d.mu.Unlock()
+	if known != "" {
+		return known, d.o.Memory
 	}
+	// What Docker has: a container can't be given more (docker run refuses
+	// it), set or shared. Asked without the lock: status reads the limits
+	// while this may wait on Docker.
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	n, err := d.CPUs(cctx)
+	cancel()
+	var c string
+	switch {
+	case err != nil:
+		// Not known now: what was set, else 2, for this container; asked
+		// again for the next.
+		return cmpOr(d.o.CPUs, "2"), d.o.Memory
+	case d.o.CPUs != "":
+		c = d.o.CPUs
+		if set, perr := strconv.ParseFloat(d.o.CPUs, 64); perr == nil && set > float64(n) {
+			c = strconv.Itoa(n)
+		}
+	case d.o.Places > 0:
+		c = Share(n, d.o.Places)
+	default:
+		c = strconv.Itoa(min(2, n))
+	}
+	d.mu.Lock()
+	d.cpus = c
+	d.mu.Unlock()
+	return c, d.o.Memory
+}
+
+// KnownLimits is what a job's container gets, as far as known now, without
+// asking Docker: the CPUs are "" until they are.
+func (d *Docker) KnownLimits() (cpus, memory string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.cpus, d.o.Memory
 }
 
