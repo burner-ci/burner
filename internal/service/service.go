@@ -9,8 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -127,4 +130,42 @@ func Alive(pid int) bool {
 		return false
 	}
 	return p.Signal(sigZero) == nil
+}
+
+// StateEnv names the state folder a service's burner serves, in its file:
+// the service's label and file are one per user, so a burner run with
+// another state folder (another config, a test) must not take that service
+// for its own.
+const StateEnv = "BURNER_STATE"
+
+var (
+	plistStateRE = regexp.MustCompile(`<key>` + StateEnv + `</key>\s*<string>([^<]*)</string>`)
+	plistErrRE   = regexp.MustCompile(`<key>StandardErrorPath</key>\s*<string>([^<]*)/service\.err</string>`)
+	unitStateRE  = regexp.MustCompile(`(?m)^Environment=("` + StateEnv + `=(?:[^"\\]|\\.)*")$`)
+	unitXDGRE    = regexp.MustCompile(`(?m)^Environment=("XDG_STATE_HOME=(?:[^"\\]|\\.)*")$`)
+)
+
+// ServedState is the state folder a service file says its burner serves, or
+// "" when it says none (a file written before burner said so).
+func ServedState(content []byte) string {
+	if m := plistStateRE.FindSubmatch(content); m != nil {
+		return html.UnescapeString(string(m[1]))
+	}
+	if m := unitStateRE.FindSubmatch(content); m != nil {
+		if v, err := strconv.Unquote(string(m[1])); err == nil {
+			return strings.ReplaceAll(strings.TrimPrefix(v, StateEnv+"="), "%%", "%")
+		}
+	}
+	// A LaunchAgent written before it said so: its standard error goes to a
+	// file in the state folder.
+	if m := plistErrRE.FindSubmatch(content); m != nil {
+		return html.UnescapeString(string(m[1]))
+	}
+	// A unit written before it said so: the XDG_STATE_HOME it was given.
+	if m := unitXDGRE.FindSubmatch(content); m != nil {
+		if v, err := strconv.Unquote(string(m[1])); err == nil {
+			return strings.ReplaceAll(strings.TrimPrefix(v, "XDG_STATE_HOME="), "%%", "%") + "/burner"
+		}
+	}
+	return ""
 }

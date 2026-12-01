@@ -420,3 +420,62 @@ func TestOtherBurnerAnswers(t *testing.T) {
 		t.Fatalf("%d %s", code, r.errOut)
 	}
 }
+
+// A service installed for another state folder isn't this burner's: up and
+// down refuse and change nothing, status and doctor say whose it is.
+func TestServiceOfAnotherStateFolder(t *testing.T) {
+	r := newHostRig(t)
+	r.d.Host.StateDir = "/tmp/test-state/burner"
+	os.WriteFile(r.m.file, []byte("<key>"+service.StateEnv+"</key>\n\t\t<string>/Users/you/.local/state/burner</string>"), 0o644)
+	r.m.state = service.State{Installed: true, Loaded: true, Running: true, PID: 999999, Detail: "launchd: running"}
+	if code := r.run("up"); code != 1 || !strings.Contains(r.errOut.String(), "installed for another state folder (/Users/you/.local/state/burner)") {
+		t.Fatalf("up: %d %s%s", code, r.out, r.errOut)
+	}
+	// down leaves the service alone, and removes this burner's scale sets.
+	forgot := false
+	r.d.Host.Forget = func(context.Context) ([]string, error) {
+		forgot = true
+		return []string{"the scale set burner-linux-test-1a2b of octo/demo"}, nil
+	}
+	r.out.Reset()
+	if code := r.run("down"); code != 0 || !forgot || !strings.Contains(r.out.String(), "it is left alone") ||
+		!strings.Contains(r.out.String(), "Removed from GitHub: the scale set burner-linux-test-1a2b of octo/demo.") ||
+		!strings.Contains(r.out.String(), "The ledger holds nothing") ||
+		!strings.Contains(r.out.String(), "keep them while it serves") {
+		t.Fatalf("down: %d %s%s", code, r.out, r.errOut)
+	}
+	if r.m.removed != 0 || len(r.m.installed) != 0 {
+		t.Fatal("the other folder's service was changed")
+	}
+	c := serviceCheck(context.Background(), r.d, nil)
+	if !c.OK || !strings.Contains(c.Detail, "not this burner's (/tmp/test-state/burner)") || strings.Contains(c.Detail, "doesn't answer") {
+		t.Fatalf("%+v", c)
+	}
+	// Its own folder: as before.
+	r.d.Host.StateDir = "/Users/you/.local/state/burner/"
+	if _, other := otherService(r.d); other {
+		t.Fatal("its own folder taken for another")
+	}
+}
+
+// A unit written before it named its folder is the default folder's; a file
+// burner can't read is taken as another's, and left alone.
+func TestServiceFileOldOrUnreadable(t *testing.T) {
+	r := newHostRig(t)
+	home, _ := os.UserHomeDir()
+	os.WriteFile(r.m.file, []byte("[Service]\nExecStart=/x run\n"), 0o644)
+	r.d.Host.StateDir = "/tmp/test-state/burner"
+	if other, ok := otherService(r.d); !ok || other != filepath.Join(home, ".local/state/burner") {
+		t.Fatal(other, ok)
+	}
+	r.d.Host.StateDir = filepath.Join(home, ".local/state/burner")
+	if other, ok := otherService(r.d); ok {
+		t.Fatal(other)
+	}
+	os.Chmod(r.m.file, 0)
+	if os.Getuid() != 0 {
+		if other, ok := otherService(r.d); !ok || !strings.Contains(other, "can't be read") {
+			t.Fatal(other, ok)
+		}
+	}
+}

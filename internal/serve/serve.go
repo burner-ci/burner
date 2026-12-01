@@ -478,20 +478,34 @@ func Kept(ctx context.Context, stateDir string) []string {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if p, err := tools.Find("docker"); err == nil {
-		size := func(ref string) (int64, bool) {
-			cmd := exec.CommandContext(ctx, p, "image", "inspect", "--format", "{{.Size}}", ref)
+		dockerCmd := func(args ...string) (string, error) {
+			cmd := exec.CommandContext(ctx, p, args...)
 			cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME=" + os.Getenv("HOME")}
 			b, err := cmd.Output()
-			n, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-			return n, err == nil && perr == nil
+			return strings.TrimSpace(string(b)), err
+		}
+		// The size on the disk, as docker image ls gives it: inspect's is
+		// the size compressed, a quarter of it (seen on 2026-11-30).
+		sizes := map[string]string{}
+		if out, err := dockerCmd("image", "ls", "--no-trunc", "--format", "{{.ID}}\t{{.Size}}"); err == nil {
+			for _, l := range strings.Split(out, "\n") {
+				if id, size, ok := strings.Cut(l, "\t"); ok {
+					sizes[id] = size
+				}
+			}
+		}
+		size := func(ref string) (string, bool) {
+			id, err := dockerCmd("image", "inspect", "--format", "{{.Id}}", ref)
+			s, ok := sizes[id]
+			return s, err == nil && ok
 		}
 		if img := LastRunner(stateDir); img != "" {
 			if n, ok := size(img); ok {
-				out = append(out, fmt.Sprintf("the runner image, %s: docker image rm %s", disk.Words(uint64(n)), img))
+				out = append(out, fmt.Sprintf("the runner image, %s: docker image rm %s", n, img))
 			}
 		}
 		if n, ok := size(docker.HolderImage()); ok {
-			out = append(out, fmt.Sprintf("the network rule's holder image, %s: docker image rm %s", disk.Words(uint64(n)), docker.HolderImage()))
+			out = append(out, fmt.Sprintf("the network rule's holder image, %s: docker image rm %s", n, docker.HolderImage()))
 		}
 	}
 	dir := RunnersDir(stateDir)

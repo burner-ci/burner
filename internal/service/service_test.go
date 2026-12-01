@@ -228,3 +228,38 @@ func TestSystemdLingerRolledBack(t *testing.T) {
 		t.Fatal("the note stays")
 	}
 }
+
+// The state folder a service serves is read back from its file, in each
+// manager's own form.
+func TestServedState(t *testing.T) {
+	sp := Spec{Binary: "/usr/local/bin/burner", StateDir: "/home/a b/.local/state/burner",
+		Env: map[string]string{"BURNER_SERVICE": "x", StateEnv: "/home/a b/100%&<x>/burner"}}
+	for _, m := range []Manager{&Launchd{Home: "/home/a b", UID: 501}, &Systemd{Home: "/home/a b", ConfigDir: "/home/a b/.config"}} {
+		if got := ServedState(m.Render(sp)); got != "/home/a b/100%&<x>/burner" {
+			t.Errorf("%s: %q", m.Name(), got)
+		}
+	}
+	if got := ServedState([]byte("[Service]\nEnvironment=\"BURNER_SERVICE=systemd\"\n")); got != "" {
+		t.Fatalf("a file that names none: %q", got)
+	}
+}
+
+// A LaunchAgent written before the state folder was in it: the folder of its
+// standard error file.
+func TestServedStateOldPlist(t *testing.T) {
+	old := []byte("<key>StandardErrorPath</key>\n\t<string>/Users/you/.local/state/burner/service.err</string>")
+	if got := ServedState(old); got != "/Users/you/.local/state/burner" {
+		t.Fatal(got)
+	}
+}
+
+// A unit written before the state folder was in it: the XDG_STATE_HOME it was
+// given, or nothing (the default folder, which the caller knows).
+func TestServedStateOldUnit(t *testing.T) {
+	if got := ServedState([]byte("[Service]\nEnvironment=\"XDG_STATE_HOME=/tmp/t/s\"\n")); got != "/tmp/t/s/burner" {
+		t.Fatal(got)
+	}
+	if got := ServedState([]byte("[Service]\nExecStart=/x run\n")); got != "" {
+		t.Fatal(got)
+	}
+}
