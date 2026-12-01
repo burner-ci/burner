@@ -85,6 +85,7 @@ func (f *frontDesk) Status() api.Status {
 func (id Identity) put(st *api.Status) {
 	st.Version, st.Binary, st.BinarySum, st.ConfigSum, st.Service = id.Version, id.Binary, id.BinarySum, id.ConfigSum, id.Service
 	st.Token = github.TokenFrom()
+	st.TokenExpires, _ = github.TokenExpires()
 }
 
 // Stop while burner starts: no job can be under way, and none is taken; what
@@ -156,6 +157,10 @@ func (s *service) Stop(mode string) error {
 }
 
 func (s *service) Status() api.Status {
+	// The token's item follows what GitHub said last, now: a token set since
+	// the hourly check is seen at once.
+	at, known := github.TokenExpires()
+	tokenItem(s.att, at, known, github.TokenFrom(), time.Now())
 	st := api.Status{Format: api.Format, PID: os.Getpid(), Started: s.started, Machine: s.machine,
 		Runner: s.runners.status(), Targets: s.eng.Snapshot(), Attention: s.att.Items(), Draining: s.eng.Draining()}
 	s.ident.put(&st)
@@ -290,8 +295,9 @@ func linuxCheck(ctx context.Context, d *docker.Docker, template string) []api.Ch
 	} else if err := d.Ready(ctx, template); err != nil {
 		out = append(out, api.Check{Name: "linux", Detail: fmt.Sprintf("can't take a job: %v (docker at %s)", err, p)})
 	} else {
+		cpus, mem := d.Limits(ctx)
 		out = append(out, api.Check{Name: "linux", OK: true, Detail: fmt.Sprintf("ready: Docker answers (%s), the runner image %s is here, "+
-			"so is the network rule's holder, and Docker's disk has room", p, template)})
+			"so is the network rule's holder, and Docker's disk has room; each job's container gets %s CPUs and %s of memory", p, template, cpus, mem)})
 	}
 	return out
 }
@@ -331,8 +337,14 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 		if err := c.Get(ctx, "/rate_limit", &rl); err != nil {
 			add("sign-in", false, "%s, which GitHub refuses: %v", tokenWords(from), err)
 		} else {
-			add("sign-in", true, "%s, which GitHub takes (%d of %d calls left this hour)", tokenWords(from),
-				rl.Resources.Core.Remaining, rl.Resources.Core.Limit)
+			words := ""
+			if at, ok := github.TokenExpires(); ok {
+				words = "; it " + api.ExpiryWords(at, time.Now())
+			}
+			// A token about to end is wrong already: there is a week to make another.
+			at, ok := github.TokenExpires()
+			add("sign-in", !ok || at.Sub(time.Now()) > TokenSoon, "%s, which GitHub takes (%d of %d calls left this hour)%s", tokenWords(from),
+				rl.Resources.Core.Remaining, rl.Resources.Core.Limit, words)
 		}
 	}
 	if p, err := tools.Find("docker"); err != nil {

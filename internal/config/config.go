@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -99,8 +100,19 @@ type Settings struct {
 	Pools     Pools     `toml:"pools"`
 	Templates Templates `toml:"templates"`
 	Disk      Disk      `toml:"disk"`
+	Container Container `toml:"container"`
 	Attention Attention `toml:"attention"`
 }
+
+// Container is what each job's container may use. Absent means burner's
+// share: Docker's CPUs divided among the containers pool's places (at least
+// 2), and 4 GB of memory.
+type Container struct {
+	CPUs   *float64 `toml:"cpus"`
+	Memory string   `toml:"memory"` // a size Docker takes: "4g", "6144m"
+}
+
+var memoryRE = regexp.MustCompile(`^[1-9][0-9]*(\.[0-9]+)?[mMgG]$`)
 
 // Templates name the VM each VM environment clones for a job: its name in
 // the VM tool, which no other VM there may share.
@@ -247,7 +259,8 @@ func LoadSettings(fsy fsys.FS, dir string) (*Settings, error) {
 	}
 	var s Settings
 	allowed := []string{"format", "pools", "pools.containers", "pools.linux-vm", "pools.macos", "attention", "attention.command",
-		"templates", "templates.linux-vm", "templates.macos", "disk", "disk.containers", "disk.linux-vm", "disk.macos"}
+		"templates", "templates.linux-vm", "templates.macos", "disk", "disk.containers", "disk.linux-vm", "disk.macos",
+		"container", "container.cpus", "container.memory"}
 	if err := decode(path, data, &s, allowed); err != nil {
 		return nil, err
 	}
@@ -281,6 +294,14 @@ func LoadSettings(fsy fsys.FS, dir string) (*Settings, error) {
 	if s.Templates.LinuxVM != "" && s.Templates.LinuxVM == s.Templates.MacOS {
 		return nil, &UnreadableError{Path: path, Line: keyLine(data, "templates", "macos"),
 			Reason: fmt.Sprintf("templates.linux-vm and templates.macos name the same VM, %q", s.Templates.MacOS)}
+	}
+	if c := s.Container.CPUs; c != nil && (math.IsNaN(*c) || math.IsInf(*c, 0) || *c < 0.5 || *c > 1024) {
+		return nil, &UnreadableError{Path: path, Line: keyLine(data, "container", "cpus"),
+			Reason: fmt.Sprintf("container.cpus is %v; it is a number of CPUs, from 0.5", *c)}
+	}
+	if m := s.Container.Memory; m != "" && !memoryRE.MatchString(m) {
+		return nil, &UnreadableError{Path: path, Line: keyLine(data, "container", "memory"),
+			Reason: fmt.Sprintf("container.memory is %q; it is a size such as \"4g\" or \"6144m\"", m)}
 	}
 	if c := s.Attention.Command; len(c) > 0 && !filepath.IsAbs(c[0]) {
 		return nil, &UnreadableError{Path: path, Line: keyLine(data, "attention", "command"),

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,25 +36,27 @@ func Socket(stateDir string) string { return filepath.Join(stateDir, "burner.soc
 
 // Status is what `burner status` shows.
 type Status struct {
-	Format    int                  `json:"format"`
-	Starting  bool                 `json:"starting,omitempty"` // burner runs, and isn't serving yet
-	PID       int                  `json:"pid"`
-	Started   time.Time            `json:"started"`
-	Machine   string               `json:"machine"`
-	Version   string               `json:"version,omitempty"`    // the running binary's version
-	Binary    string               `json:"binary,omitempty"`     // the running binary's path
-	BinarySum string               `json:"binary_sum,omitempty"` // its SHA-256, at start
-	ConfigSum string               `json:"config_sum,omitempty"` // config.toml and repos.toml's, as read at start
-	Service   string               `json:"service,omitempty"`    // "launchd", "systemd", or "" in the foreground
-	Token     string               `json:"token,omitempty"`      // where the token used last came from: never the token
-	Draining  bool                 `json:"draining,omitempty"`   // taking no new job: it stops once those under way end
-	Runner    Runner               `json:"runner"`
-	Awake     bool                 `json:"awake"`
-	Targets   []engine.TargetState `json:"targets"`
-	Pools     []Pool               `json:"pools"`
-	Attempts  []ledger.Attempt     `json:"attempts"`
-	Attention []attention.Item     `json:"attention"`
-	History   []ledger.Entry       `json:"history"`
+	Format    int       `json:"format"`
+	Starting  bool      `json:"starting,omitempty"` // burner runs, and isn't serving yet
+	PID       int       `json:"pid"`
+	Started   time.Time `json:"started"`
+	Machine   string    `json:"machine"`
+	Version   string    `json:"version,omitempty"`    // the running binary's version
+	Binary    string    `json:"binary,omitempty"`     // the running binary's path
+	BinarySum string    `json:"binary_sum,omitempty"` // its SHA-256, at start
+	ConfigSum string    `json:"config_sum,omitempty"` // config.toml and repos.toml's, as read at start
+	Service   string    `json:"service,omitempty"`    // "launchd", "systemd", or "" in the foreground
+	Token     string    `json:"token,omitempty"`      // where the token used last came from: never the token
+	// TokenExpires is when that token expires, when GitHub says so.
+	TokenExpires time.Time            `json:"token_expires,omitzero"`
+	Draining     bool                 `json:"draining,omitempty"` // taking no new job: it stops once those under way end
+	Runner       Runner               `json:"runner"`
+	Awake        bool                 `json:"awake"`
+	Targets      []engine.TargetState `json:"targets"`
+	Pools        []Pool               `json:"pools"`
+	Attempts     []ledger.Attempt     `json:"attempts"`
+	Attention    []attention.Item     `json:"attention"`
+	History      []ledger.Entry       `json:"history"`
 }
 
 // Runner is the runner burner uses, and what it last learned of releases.
@@ -119,6 +122,13 @@ type answer struct {
 	Data   any `json:"data"`
 }
 
+// ErrSocketPath is a state folder whose path is too long for the API's socket.
+var ErrSocketPath = errors.New("the state folder's path is too long for burner's socket")
+
+// maxSocketPath is the longest path a Unix socket takes: sun_path's size,
+// less its end, which is 104 bytes on macOS and 108 on Linux.
+var maxSocketPath = map[string]int{"darwin": 103, "linux": 107}[runtime.GOOS]
+
 // ErrRunning is a socket another burner answers on.
 var ErrRunning = errors.New("another burner answers on its socket")
 
@@ -132,6 +142,13 @@ func Listen(stateDir string) (net.Listener, error) {
 		return nil, err
 	}
 	path := Socket(stateDir)
+	// A Unix socket's path has a length the system fixes: longer, and
+	// nothing can listen on it or connect to it, which would read as
+	// "invalid argument", and as another burner holding it.
+	if len(path) > maxSocketPath {
+		return nil, fmt.Errorf("%w: %s is %d bytes, and a socket's path is %d at most on this system: use a state folder "+
+			"with a shorter path (XDG_STATE_HOME)", ErrSocketPath, path, len(path), maxSocketPath)
+	}
 	c, err := net.DialTimeout("unix", path, time.Second)
 	switch {
 	case err == nil:
@@ -398,5 +415,25 @@ func dialErr(err error) error {
 	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) || errors.Is(err, os.ErrNotExist) {
 		return ErrNotRunning
 	}
+	if errors.Is(err, syscall.EINVAL) {
+		// What the system says of a socket path that is too long: no burner
+		// could listen there either.
+		return fmt.Errorf("%w (XDG_STATE_HOME): %v", ErrSocketPath, err)
+	}
 	return fmt.Errorf("asking the burner running here: %w", err)
+}
+
+// ExpiryWords says when a token ends, for people: its day, and how far off.
+func ExpiryWords(at, now time.Time) string {
+	left := at.Sub(now)
+	day := at.Local().Format("2 January 2006")
+	switch {
+	case left <= 0:
+		return "expired on " + day
+	case left < time.Hour:
+		return fmt.Sprintf("expires on %s, in less than an hour", day)
+	case left < 48*time.Hour:
+		return fmt.Sprintf("expires on %s, in %d hours", day, int(left/time.Hour))
+	}
+	return fmt.Sprintf("expires on %s, in %d days", day, int(left/(24*time.Hour)))
 }

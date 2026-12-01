@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -163,5 +164,44 @@ func TestStop(t *testing.T) {
 	}
 	if err := Dial(shortDir(t)).Stop(context.Background(), StopWait); !errors.Is(err, ErrNotRunning) {
 		t.Fatal(err)
+	}
+}
+
+// A state folder whose path is too long for a socket is said as that, not as
+// another burner answering.
+func TestListenPathTooLong(t *testing.T) {
+	if maxSocketPath == 0 {
+		t.Skip("no limit known on this system")
+	}
+	dir := filepath.Join(t.TempDir(), strings.Repeat("a-long-folder-name/", 8))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Listen(dir)
+	if !errors.Is(err, ErrSocketPath) || errors.Is(err, ErrRunning) || !strings.Contains(err.Error(), "XDG_STATE_HOME") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestExpiryWords(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for d, want := range map[time.Duration]string{-time.Hour: "expired on", 30 * time.Minute: "in less than an hour",
+		5 * time.Hour: "in 5 hours", 50 * time.Hour: "in 2 days", 8 * 24 * time.Hour: "in 8 days"} {
+		if got := ExpiryWords(now.Add(d), now); !strings.Contains(got, want) {
+			t.Errorf("%v: %q, want %q", d, got, want)
+		}
+	}
+}
+
+// The client says the same of a socket path too long to dial: the system's
+// "invalid argument" isn't another burner.
+func TestDialPathTooLong(t *testing.T) {
+	if maxSocketPath == 0 {
+		t.Skip("no limit known on this system")
+	}
+	dir := filepath.Join(t.TempDir(), strings.Repeat("a-long-folder-name/", 8))
+	_, err := Dial(dir).Status(context.Background())
+	if !errors.Is(err, ErrSocketPath) || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("got %v", err)
 	}
 }
