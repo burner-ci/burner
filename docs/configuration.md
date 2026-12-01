@@ -138,7 +138,20 @@ In the state folder:
 
 ### A second burner, for a test
 
-A burner with other `XDG_CONFIG_HOME` and `XDG_STATE_HOME` keeps its own repositories, ledger and scale sets. Run it
-in the foreground (`burner run`): the service is one per user, and a burner with another state folder won't change
-or stop it. `gh` reads its sign-in from `XDG_CONFIG_HOME` too, so in that shell `gh` isn't signed in; burner itself
-still finds gh's token.
+A burner with other `XDG_CONFIG_HOME` and `XDG_STATE_HOME` keeps its own repositories, ledger and scale sets:
+
+```sh
+export XDG_CONFIG_HOME=/tmp/test/config XDG_STATE_HOME=/tmp/test/state
+burner add octo/demo
+burner run            # in the foreground; Ctrl-C stops it
+burner down           # afterwards: removes its scale sets from GitHub
+```
+
+- Run it in the foreground. The service is one per user: a burner with another state folder won't install, change
+  or stop it. Its `status` and `doctor` say the service installed here is another folder's, and `burner down`
+  leaves that service alone and removes only this burner's scale sets.
+- The token set with `burner token set` is one per user on a Mac (the keychain item), shared by both burners;
+  on Linux each config folder has its own. With none set, both use gh's.
+- `gh` reads its own sign-in from `XDG_CONFIG_HOME` too, so in that shell `gh` isn't signed in (run it in
+  another shell); burner itself still finds gh's token.
+- The state folder is made by `burner run`, not by `burner add`.

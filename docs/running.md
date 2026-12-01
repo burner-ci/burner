@@ -72,9 +72,11 @@ rm ~/.local/bin/burner # or brew uninstall burner, once released
 ```
 
 `burner down` prints what it keeps, with the command that removes each: the runner image (about 1.8 GB), the
-network rule's image (about 23 MB) and, on a Mac with VM jobs, the runner's files for VMs (about 260 MB).
+network rule's image (about 23 MB) and, on a Mac with VM jobs, the runner's files for VMs (about 260 MB; removed
+with the state folder above). Remove the two images with the `docker image rm` commands it prints, unless something
+else of yours uses GitHub's runner image.
 
 What may stay on GitHub: the scale sets of a burner stopped in the foreground (`burner run`, then Ctrl-C), and of a
 repository removed with `burner remove`. They are idle: no runner, no job. `burner down` removes this machine's
-scale sets for the repositories served at that moment, so serve the repository again (`burner add`), run
-`burner down`, then `burner remove` it.
+scale sets for the repositories served at that moment, also for a burner that only ran in the foreground. For a
+repository removed already: serve it again (`burner add`), run `burner down`, then `burner remove` it.

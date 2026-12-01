@@ -243,3 +243,12 @@ func TestServedState(t *testing.T) {
 		t.Fatalf("a file that names none: %q", got)
 	}
 }
+
+// A LaunchAgent written before the state folder was in it: the folder of its
+// standard error file.
+func TestServedStateOldPlist(t *testing.T) {
+	old := []byte("<key>StandardErrorPath</key>\n\t<string>/Users/you/.local/state/burner/service.err</string>")
+	if got := ServedState(old); got != "/Users/you/.local/state/burner" {
+		t.Fatal(got)
+	}
+}

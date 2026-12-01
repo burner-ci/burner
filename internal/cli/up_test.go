@@ -428,12 +428,19 @@ func TestServiceOfAnotherStateFolder(t *testing.T) {
 	r.d.Host.StateDir = "/tmp/test-state/burner"
 	os.WriteFile(r.m.file, []byte("<key>"+service.StateEnv+"</key>\n\t\t<string>/Users/you/.local/state/burner</string>"), 0o644)
 	r.m.state = service.State{Installed: true, Loaded: true, Running: true, PID: 999999, Detail: "launchd: running"}
-	for _, cmd := range []string{"up", "down"} {
-		r.out.Reset()
-		r.errOut.Reset()
-		if code := r.run(cmd); code != 1 || !strings.Contains(r.errOut.String(), "installed for another state folder (/Users/you/.local/state/burner)") {
-			t.Fatalf("%s: %d %s%s", cmd, code, r.out, r.errOut)
-		}
+	if code := r.run("up"); code != 1 || !strings.Contains(r.errOut.String(), "installed for another state folder (/Users/you/.local/state/burner)") {
+		t.Fatalf("up: %d %s%s", code, r.out, r.errOut)
+	}
+	// down leaves the service alone, and removes this burner's scale sets.
+	forgot := false
+	r.d.Host.Forget = func(context.Context) ([]string, error) {
+		forgot = true
+		return []string{"the scale set burner-linux-test-1a2b of octo/demo"}, nil
+	}
+	r.out.Reset()
+	if code := r.run("down"); code != 0 || !forgot || !strings.Contains(r.out.String(), "it is left alone") ||
+		!strings.Contains(r.out.String(), "Removed from GitHub: the scale set burner-linux-test-1a2b of octo/demo.") {
+		t.Fatalf("down: %d %s%s", code, r.out, r.errOut)
 	}
 	if r.m.removed != 0 || len(r.m.installed) != 0 {
 		t.Fatal("the other folder's service was changed")

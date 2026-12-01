@@ -86,13 +86,15 @@ The ledger holds nothing: nothing of burner's is left to clean up.
 and 23 MB.)
 
 Changes: removes the service file, the service, lingering if `burner up` turned it on, and this machine's scale sets
-on GitHub. Keeps the config, the state folder and the images.
+on GitHub. Keeps the config, the state folder and the images. Run by a burner with another state folder than the
+service's, it leaves the service alone and removes only that burner's scale sets.
 
 ## burner run
 
 Serves in the foreground until Ctrl-C: what the service runs. A second Ctrl-C stops it at once, and what it owes is
 settled at its next start. Use it to try burner, or with another config and state folder
-([Configuration](configuration.md#a-second-burner-for-a-test)). Its scale sets stay on GitHub after it stops.
+([Configuration](configuration.md#a-second-burner-for-a-test)). Its scale sets stay on GitHub after it stops:
+`burner down` removes them.
 
 ## burner status
 

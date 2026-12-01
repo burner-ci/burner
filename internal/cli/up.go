@@ -238,7 +238,18 @@ func down(ctx context.Context, args []string, d Deps) error {
 		return errors.New("burner knows no service manager here (launchd on macOS, systemd on Linux)")
 	}
 	if other, ok := otherService(d); ok {
-		return errOther(m, other, d.Host.StateDir)
+		// This burner isn't that service: the service is left alone. What
+		// this burner registered with GitHub (a foreground run's scale sets)
+		// goes, once it doesn't run.
+		if s, err := d.Service.Client.Status(ctx); err == nil {
+			return fmt.Errorf("burner runs in the foreground here (process %d): Ctrl-C stops it; burner down then removes its scale sets", s.PID)
+		} else if !errors.Is(err, api.ErrNotRunning) {
+			return err
+		}
+		fmt.Fprintf(d.Stdout, "%s %s is installed for another state folder (%s), not this burner's: it is left alone.\n",
+			m.Name(), m.Label(), other)
+		forget(ctx, d)
+		return nil
 	}
 	s, aerr := serviceStatus(ctx, d)
 	if aerr != nil && !errors.Is(aerr, api.ErrNotRunning) && wait {

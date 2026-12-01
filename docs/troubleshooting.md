@@ -94,7 +94,6 @@ Each line `doctor` can mark `NO`, by its name:
 |---|---|---|
 | `sign-in` | burner has no GitHub token | `gh auth login`, or `burner token set` |
 | `sign-in` | …, which GitHub refuses | the token was revoked or has expired: set another |
-| `sign-in` | … it expires on …, in N days | it ends within a week: set another |
 | `security` | `/usr/bin/security` can't be run (macOS) | the keychain tool is part of macOS: check the system |
 | `docker` | not found | install Docker |
 | `docker` | found at …, and the daemon doesn't answer | start Docker (Docker Desktop on a Mac) |
@@ -104,7 +103,7 @@ Each line `doctor` can mark `NO`, by its name:
 | `config` | … can't be used: … | fix the file at the line named; nothing was changed |
 | `repo octo/demo` | octo/demo is not served: … | as [refused](#refusedoctodemo) above |
 | `repo octo/demo macos` | no macos template is named, or the yes to a VM job's network wasn't given | name the template; `burner add octo/demo --env macos` asks |
-| `attention` | the items of the attention list | as above |
+| `attention` | the items of the attention list | as above; a token ending within a week is one |
 | `service` | burner ended, and the system starts it again shortly | `burner logs` says why it ended |
 | `service` | … is installed, and burner isn't running | `burner logs` says why; `burner up` starts it |
 | `binary` | it runs another binary than this one, or the config changed since it started | `burner up` restarts it when no job is under way |

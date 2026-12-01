@@ -140,6 +140,7 @@ const StateEnv = "BURNER_STATE"
 
 var (
 	plistStateRE = regexp.MustCompile(`<key>` + StateEnv + `</key>\s*<string>([^<]*)</string>`)
+	plistErrRE   = regexp.MustCompile(`<key>StandardErrorPath</key>\s*<string>([^<]*)/service\.err</string>`)
 	unitStateRE  = regexp.MustCompile(`(?m)^Environment=("` + StateEnv + `=(?:[^"\\]|\\.)*")$`)
 )
 
@@ -153,6 +154,11 @@ func ServedState(content []byte) string {
 		if v, err := strconv.Unquote(string(m[1])); err == nil {
 			return strings.ReplaceAll(strings.TrimPrefix(v, StateEnv+"="), "%%", "%")
 		}
+	}
+	// A LaunchAgent written before it said so: its standard error goes to a
+	// file in the state folder.
+	if m := plistErrRE.FindSubmatch(content); m != nil {
+		return html.UnescapeString(string(m[1]))
 	}
 	return ""
 }

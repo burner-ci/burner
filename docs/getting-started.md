@@ -27,13 +27,20 @@ brew install burner-ci/tap/burner                                               
 curl -fsSL https://github.com/burner-ci/burner/releases/latest/download/install.sh | sh   # Linux
 ```
 
-Until then, [build it](../CONTRIBUTING.md#building) or use a build you were given. Put the binary at
-`~/.local/bin/burner` and make sure that folder is on your `PATH`. Then:
+Until then, [build it](../CONTRIBUTING.md#building) or use a build you were given, and put it on your `PATH`:
+
+```sh
+mkdir -p ~/.local/bin
+cp burner ~/.local/bin/burner && chmod 755 ~/.local/bin/burner
+echo $PATH | tr ':' '\n' | grep -x ~/.local/bin   # prints the folder if it is on your PATH
+```
 
 ```console
 $ burner version
 burner fbbab5f
 ```
+
+Your build prints its own version.
 
 ## 2. Check what burner sees
 
@@ -76,11 +83,13 @@ $ burner token set < token.txt
 Kept. burner uses it from now on, before gh's; 'burner doctor' checks that GitHub takes it. A running burner uses it from its next call to GitHub.
 ```
 
-Run `burner token set` with no file and it asks for the token without showing it.
+Run `burner token set` with no file and it asks for the token without showing it. If the token has an end date
+within a week, `burner doctor` then says so on its `attention` line, marked `NO`: the token works, and that is
+the reminder to make another before it ends.
 
 ## 3. Serve a repository
 
-From a checkout of the repository, or naming it:
+Name it, or run `burner add` with no name in a checkout of it (burner takes its `origin`):
 
 ```console
 $ burner add octo/demo
@@ -126,7 +135,9 @@ jobs:
       - run: echo "hello from $RUNNER_NAME"
 ```
 
-Push it. GitHub gives the job to burner's scale set within seconds; burner makes a container, starts a runner in
+Push it. A workflow runs when its trigger says (`on: push`, …); one with `on: workflow_dispatch` runs when you
+start it (`gh workflow run`), and only once it is on the repository's default branch. GitHub gives the job to
+burner's scale set within seconds; burner makes a container, starts a runner in
 it, and the job runs. [Writing workflows](workflows.md) says what the container has.
 
 ## 6. Watch it

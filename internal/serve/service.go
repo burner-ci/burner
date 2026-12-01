@@ -344,9 +344,9 @@ func Doctor(ctx context.Context, configDir, stateDir string) []api.Check {
 			if at, ok := github.TokenExpires(); ok {
 				words = "; it " + api.ExpiryWords(at, time.Now())
 			}
-			// A token about to end is wrong already: there is a week to make another.
-			at, ok := github.TokenExpires()
-			add("sign-in", !ok || at.Sub(time.Now()) > TokenSoon, "%s, which GitHub takes (%d of %d calls left this hour)%s", tokenWords(from),
+			// The token works: ok. One that ends soon is an item of the
+			// attention list, which doctor's attention line shows.
+			add("sign-in", true, "%s, which GitHub takes (%d of %d calls left this hour)%s", tokenWords(from),
 				rl.Resources.Core.Remaining, rl.Resources.Core.Limit, words)
 		}
 	}
