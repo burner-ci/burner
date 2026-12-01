@@ -62,7 +62,9 @@ item. The causes:
 | Docker doesn't answer | start Docker |
 | the runner image … can't be had | the registry can't be reached; it is tried again |
 
-The item clears, and the jobs run, within 30 seconds of it being put right.
+Once it is put right, the item clears and the jobs run within 30 seconds. A runner that couldn't be fetched is
+tried again within the hour, or when burner starts. A change to `config.toml` (a template's name) takes effect when
+burner starts again: `burner up`.
 
 ### disk:linux, disk:linux-vm, disk:macos
 

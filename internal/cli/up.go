@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -465,11 +466,24 @@ func otherService(d Deps) (string, bool) {
 		return "", false
 	}
 	content, err := os.ReadFile(m.File())
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return "", false
 	}
+	if err != nil {
+		// A file burner can't read may be another burner's: left alone.
+		return fmt.Sprintf("unknown: %s can't be read", m.File()), true
+	}
 	served := service.ServedState(content)
-	if served == "" || filepath.Clean(served) == filepath.Clean(d.Host.StateDir) {
+	if served == "" {
+		// A unit written before it named its folder, with no XDG_STATE_HOME:
+		// the default one.
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "unknown: no home folder", true
+		}
+		served = filepath.Join(home, ".local", "state", "burner")
+	}
+	if filepath.Clean(served) == filepath.Clean(d.Host.StateDir) {
 		return "", false
 	}
 	return served, true

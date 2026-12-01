@@ -14,7 +14,10 @@ own collaborators.
 
 burner talks to GitHub with one of two tokens:
 
-1. A **fine-grained token** you give it with `burner token set`. It needs **Administration: read and write** on each
+1. A **fine-grained token** you give it with `burner token set`. Make it at
+   [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new): the
+   resource owner is the account or organization that owns the repositories, and "Only select repositories" names
+   them. It needs **Administration: read and write** on each
    repository served (GitHub adds Metadata: read itself). Nothing else was needed in testing: not Actions, not
    Contents. Kept in the login keychain on macOS (service `burner`, account `github.com`), and in
    `~/.config/burner/token` on Linux, which burner refuses to use if anyone but you can read it.
@@ -26,8 +29,8 @@ A token you set comes first; if burner can't use it (the keychain refuses, the f
 an error, not a reason to fall back to gh's. `burner status` and `burner doctor` say which token is in use, never
 its value, and when it expires if it does ([When something is wrong](troubleshooting.md#token)).
 
-The token is never written in the service's file, never given to an instance or to any program burner starts, and
-never logged. It goes to GitHub's API host only: a redirect elsewhere is refused before the token is sent.
+The token is never written in the service's file, never given to an instance or to a program burner starts (except
+macOS's `security`, which stores it in the keychain, on its standard input), and never logged. It goes to GitHub's API host only: a redirect elsewhere is refused before the token is sent.
 
 The token is the most valuable thing burner holds: it can register runners on, and change the settings of, every
 repository it reaches.

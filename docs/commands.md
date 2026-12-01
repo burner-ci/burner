@@ -22,10 +22,11 @@ Already served; now serving octo/demo here on linux, linux-vm, macos.
   runs-on for linux: burner-linux, or [self-hosted, Linux, ARM64, burner-linux]
   runs-on for linux-vm: burner-linux-vm, or [self-hosted, Linux, ARM64, burner-linux-vm]
   runs-on for macos: burner-macos, or [self-hosted, macOS, ARM64, burner-macos]
-Its jobs run once burner is up here: burner up installs the service; burner run serves in the foreground.
+Its jobs run once burner is up here: burner up installs the service, or restarts it on the new list; a burner run in the foreground serves it once started again.
 ```
 
-Changes: `repos.toml`. On GitHub, nothing until burner runs.
+Changes: `repos.toml`. A burner already running reads it only when it starts: run `burner up` (or start `burner run`
+again). On GitHub, nothing until burner runs.
 
 ## burner remove
 

@@ -406,7 +406,8 @@ func add(ctx context.Context, args []string, d Deps) error {
 		fmt.Fprintln(d.Stdout, "Its jobs run once this burner runs: burner run serves in the foreground (the service installed here is another state folder's).")
 		return nil
 	}
-	fmt.Fprintln(d.Stdout, "Its jobs run once burner is up here: burner up installs the service; burner run serves in the foreground.")
+	fmt.Fprintln(d.Stdout, "Its jobs run once burner is up here: burner up installs the service, or restarts it on the new list; "+
+		"a burner run in the foreground serves it once started again.")
 	return nil
 }
 

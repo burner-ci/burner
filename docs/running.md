@@ -64,6 +64,10 @@ changes nothing: run `burner up` again once the job has ended. `burner status` s
 
 ## Uninstalling
 
+Remove the state folder only once `burner down` says "The ledger holds nothing". If it lists something still owed
+(Docker, VMPal or GitHub didn't answer), start burner again (`burner up`, or `burner run` and Ctrl-C) once they
+answer: it settles what is owed when it starts. The ledger is the only record of what to delete.
+
 ```sh
 burner down            # stops the service, removes it and this machine's scale sets on GitHub
 burner token remove    # on a Mac, if you set one (on Linux it is in ~/.config/burner, removed below)

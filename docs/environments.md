@@ -81,6 +81,19 @@ setting doesn't carry from a template to its clones.
 
 You don't install GitHub's runner in a template: burner copies the newest release into each clone.
 
+### Keeping a template up to date
+
+The template's updates are turned off, so clones start the same each time. To update it:
+
+1. Start the template (`vmpal start <template>`). While it runs, jobs of that environment wait, with a `ready:` item
+   ([When something is wrong](troubleshooting.md#readylinux-readylinux-vm-readymacos)); the other environments go on.
+2. Update it inside (`sudo apt-get update && sudo apt-get upgrade` on Linux, Software Update on macOS) and add what
+   your jobs need.
+3. Shut it down from inside, and run `burner env check`.
+
+The waiting jobs start within 30 seconds of the template being shut down. This procedure wasn't run end to end for
+this page; each step was, apart.
+
 ### burner env check
 
 `burner env check` looks at each environment, and for a VM it makes a clone of the template, starts it as a job's

@@ -142,6 +142,7 @@ var (
 	plistStateRE = regexp.MustCompile(`<key>` + StateEnv + `</key>\s*<string>([^<]*)</string>`)
 	plistErrRE   = regexp.MustCompile(`<key>StandardErrorPath</key>\s*<string>([^<]*)/service\.err</string>`)
 	unitStateRE  = regexp.MustCompile(`(?m)^Environment=("` + StateEnv + `=(?:[^"\\]|\\.)*")$`)
+	unitXDGRE    = regexp.MustCompile(`(?m)^Environment=("XDG_STATE_HOME=(?:[^"\\]|\\.)*")$`)
 )
 
 // ServedState is the state folder a service file says its burner serves, or
@@ -159,6 +160,12 @@ func ServedState(content []byte) string {
 	// file in the state folder.
 	if m := plistErrRE.FindSubmatch(content); m != nil {
 		return html.UnescapeString(string(m[1]))
+	}
+	// A unit written before it said so: the XDG_STATE_HOME it was given.
+	if m := unitXDGRE.FindSubmatch(content); m != nil {
+		if v, err := strconv.Unquote(string(m[1])); err == nil {
+			return strings.ReplaceAll(strings.TrimPrefix(v, "XDG_STATE_HOME="), "%%", "%") + "/burner"
+		}
 	}
 	return ""
 }

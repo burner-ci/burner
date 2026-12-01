@@ -252,3 +252,14 @@ func TestServedStateOldPlist(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// A unit written before the state folder was in it: the XDG_STATE_HOME it was
+// given, or nothing (the default folder, which the caller knows).
+func TestServedStateOldUnit(t *testing.T) {
+	if got := ServedState([]byte("[Service]\nEnvironment=\"XDG_STATE_HOME=/tmp/t/s\"\n")); got != "/tmp/t/s/burner" {
+		t.Fatal(got)
+	}
+	if got := ServedState([]byte("[Service]\nExecStart=/x run\n")); got != "" {
+		t.Fatal(got)
+	}
+}

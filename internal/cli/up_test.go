@@ -457,3 +457,25 @@ func TestServiceOfAnotherStateFolder(t *testing.T) {
 		t.Fatal("its own folder taken for another")
 	}
 }
+
+// A unit written before it named its folder is the default folder's; a file
+// burner can't read is taken as another's, and left alone.
+func TestServiceFileOldOrUnreadable(t *testing.T) {
+	r := newHostRig(t)
+	home, _ := os.UserHomeDir()
+	os.WriteFile(r.m.file, []byte("[Service]\nExecStart=/x run\n"), 0o644)
+	r.d.Host.StateDir = "/tmp/test-state/burner"
+	if other, ok := otherService(r.d); !ok || other != filepath.Join(home, ".local/state/burner") {
+		t.Fatal(other, ok)
+	}
+	r.d.Host.StateDir = filepath.Join(home, ".local/state/burner")
+	if other, ok := otherService(r.d); ok {
+		t.Fatal(other)
+	}
+	os.Chmod(r.m.file, 0)
+	if os.Getuid() != 0 {
+		if other, ok := otherService(r.d); !ok || !strings.Contains(other, "can't be read") {
+			t.Fatal(other, ok)
+		}
+	}
+}

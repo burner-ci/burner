@@ -194,6 +194,9 @@ func (s *service) EnvCheck(ctx context.Context) []api.Check {
 
 func (s *service) Doctor(ctx context.Context) []api.Check {
 	checks := Doctor(ctx, s.configDir, s.stateDir)
+	// What the sign-in check just learnt of the token's end shows below.
+	at, known := github.TokenExpires()
+	tokenItem(s.att, at, known, github.TokenFrom(), time.Now())
 	checks = append(checks, api.Check{Name: "burner run", OK: true,
 		Detail: fmt.Sprintf("running here (process %d, since %s)", os.Getpid(), s.started.Format(time.DateTime))})
 	if items := s.att.Items(); len(items) > 0 {

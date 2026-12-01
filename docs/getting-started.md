@@ -35,6 +35,9 @@ cp burner ~/.local/bin/burner && chmod 755 ~/.local/bin/burner
 echo $PATH | tr ':' '\n' | grep -x ~/.local/bin   # prints the folder if it is on your PATH
 ```
 
+If it prints nothing, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile (`~/.zshrc` on a Mac,
+`~/.bashrc` or `~/.profile` on Linux) and open a new terminal.
+
 ```console
 $ burner version
 burner fbbab5f
