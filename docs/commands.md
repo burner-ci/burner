@@ -77,17 +77,15 @@ Stopping burner (process 2628): 0 attempts under way end, their instances and ru
 burner is down: systemd burner.service removed.
 Removed from GitHub: the scale set burner-linux-mybox-5c3d of octo/demo.
 Kept on this machine, so the next burner up doesn't fetch them again:
-  the runner image, 419 MB: docker image rm ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
-  the network rule's holder image, 4 MB: docker image rm burner-holder:fcaecd5b1373
+  the runner image, 1.84GB: docker image rm ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
+  the network rule's holder image, 22.6MB: docker image rm burner-holder:fcaecd5b1373
 The ledger holds nothing: nothing of burner's is left to clean up.
 ```
 
-(The sizes shown there were the images' compressed sizes; burner now shows their size on the disk, about 1.8 GB
-and 23 MB.)
-
 Changes: removes the service file, the service, lingering if `burner up` turned it on, and this machine's scale sets
 on GitHub. Keeps the config, the state folder and the images. Run by a burner with another state folder than the
-service's, it leaves the service alone and removes only that burner's scale sets.
+service's, it leaves the service alone, removes only that burner's scale sets, and says to keep the images: the
+service uses them.
 
 ## burner run
 

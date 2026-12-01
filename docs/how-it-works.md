@@ -66,8 +66,9 @@ stays owed, holds its pool's place if its instance may still exist, is tried aga
 ## Stopping
 
 On `burner down` or Ctrl-C, burner stops each runner (which cancels its job and tells GitHub), deletes the
-instances and registrations, and waits up to 90 seconds (30 under launchd, which allows a LaunchAgent 60). What
-isn't done by then stays owed, and is settled at the next start.
+instances and registrations. It gives the cleanup 90 seconds (30 under launchd, which allows a LaunchAgent 60);
+`burner down` waits for the whole stop, and says how long that may take (2m28s under systemd). What isn't done by
+then stays owed, and is settled at the next start.
 
 ## GitHub's side
 

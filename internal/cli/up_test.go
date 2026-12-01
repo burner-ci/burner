@@ -440,7 +440,8 @@ func TestServiceOfAnotherStateFolder(t *testing.T) {
 	r.out.Reset()
 	if code := r.run("down"); code != 0 || !forgot || !strings.Contains(r.out.String(), "it is left alone") ||
 		!strings.Contains(r.out.String(), "Removed from GitHub: the scale set burner-linux-test-1a2b of octo/demo.") ||
-		!strings.Contains(r.out.String(), "The ledger holds nothing") {
+		!strings.Contains(r.out.String(), "The ledger holds nothing") ||
+		!strings.Contains(r.out.String(), "keep them while it serves") {
 		t.Fatalf("down: %d %s%s", code, r.out, r.errOut)
 	}
 	if r.m.removed != 0 || len(r.m.installed) != 0 {

@@ -150,8 +150,12 @@ burner down           # afterwards: removes its scale sets from GitHub
 - Run it in the foreground. The service is one per user: a burner with another state folder won't install, change
   or stop it. Its `status` and `doctor` say the service installed here is another folder's, and `burner down`
   leaves that service alone and removes only this burner's scale sets.
-- The token set with `burner token set` is one per user on a Mac (the keychain item), shared by both burners;
-  on Linux each config folder has its own. With none set, both use gh's.
+- On a Mac, the token set with `burner token set` is one per user (the keychain item), shared by both burners:
+  don't run `burner token set` for the test burner while the service runs, or the service changes token too.
+  With none set, both use gh's. On Linux each config folder has its own token.
+- To run it without a terminal: `nohup burner run > /tmp/test/run.log 2>&1 & echo $! > /tmp/test/run.pid`, and
+  later `kill -INT $(cat /tmp/test/run.pid)`.
+- The images are the service's too: keep them when `burner down` lists them.
 - `gh` reads its own sign-in from `XDG_CONFIG_HOME` too, so in that shell `gh` isn't signed in (run it in
   another shell); burner itself still finds gh's token.
 - The state folder is made by `burner run`, not by `burner add`. Its `machine` file holds a name of its own, so

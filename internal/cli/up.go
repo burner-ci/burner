@@ -249,6 +249,7 @@ func down(ctx context.Context, args []string, d Deps) error {
 		fmt.Fprintf(d.Stdout, "%s %s is installed for another state folder (%s), not this burner's: it is left alone.\n",
 			m.Name(), m.Label(), other)
 		forget(ctx, d)
+		fmt.Fprintln(d.Stdout, "The images are the installed service's too: keep them while it serves.")
 		printLedger(d)
 		return nil
 	}
