@@ -37,9 +37,22 @@ burner remove [owner/name | --id N]
 Stops serving a repository. With no name, the checkout's. `--id N` takes the entry by the number `burner list`
 shows, without asking GitHub (for a repository deleted or renamed since).
 
-Changes: `repos.toml`. A running burner keeps serving the repository until it restarts: `burner up`, or, when it
-was the last one, `burner down`. Its scale set stays on GitHub, idle: [Running it](running.md#uninstalling) says
-how to take it off.
+```console
+$ burner remove octo/demo
+No longer serving octo/demo (repository 123456789) here.
+Removed from GitHub: the scale set burner-linux-mybox-5c3d of octo/demo; GitHub no longer lists it.
+```
+
+Changes: `repos.toml`, and, when no burner runs here, the repository's scale sets on GitHub. burner then asks GitHub
+whether each is gone, and says so; "not confirmed" means GitHub still listed it, or couldn't be asked: `burner down`
+asks again. A running burner keeps serving the repository until it starts again, and would remake a scale set
+deleted under it, so `remove` leaves it and says so:
+
+```console
+$ burner remove octo/demo
+No longer serving octo/demo (repository 123456789) here.
+The burner running here (process 3754) serves it until it starts again: burner up restarts it without it (a job under way finishes first) and removes its scale set from GitHub. If it was the last repository served, burner down does.
+```
 
 ## burner list
 
@@ -76,15 +89,15 @@ new job and stops once the jobs under way have ended.
 $ burner down
 Stopping burner (process 2628): 0 attempts under way end, their instances and runners removed (up to 2m28s; what isn't done by then stays owed in the ledger).
 burner is down: systemd burner.service removed.
-Removed from GitHub: the scale set burner-linux-mybox-5c3d of octo/demo.
+Removed from GitHub: the scale set burner-linux-mybox-5c3d of octo/demo; GitHub no longer lists it.
 Kept on this machine, so the next burner up doesn't fetch them again:
   the runner image, 1.84GB: docker image rm ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
-  the network rule's holder image, 22.6MB: docker image rm burner-holder:fcaecd5b1373
+  the network rule's holder image, 22.6MB: docker image rm burner-holder:a17cde4bc4ea
 The ledger holds nothing: nothing of burner's is left to clean up.
 ```
 
 Changes: removes the service file, the service, lingering if `burner up` turned it on, and this machine's scale sets
-on GitHub. Keeps the config, the state folder and the images. Run by a burner with another state folder than the
+on GitHub, each asked of GitHub afterwards, as `remove` does. Keeps the config, the state folder and the images. Run by a burner with another state folder than the
 service's, it leaves the service alone, removes only that burner's scale sets, and says to keep the images: the
 service uses them.
 
@@ -155,5 +168,5 @@ Changes: the login keychain on macOS, `~/.config/burner/token` on Linux.
 
 ```console
 $ burner version
-burner fbbab5f
+burner 0.0.1-snapshot (commit 66f0d4f, built 2026-12-01 23:44 UTC)
 ```

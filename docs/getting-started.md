@@ -27,9 +27,16 @@ A few words first:
 burner isn't released yet. Once it is:
 
 ```sh
-brew install burner-ci/tap/burner                                                   # macOS
+brew install --cask burner-ci/tap/burner                                            # macOS
 curl -fsSL https://github.com/burner-ci/burner/releases/latest/download/install.sh | sh   # Linux
 ```
+
+- The cask puts `burner` in Homebrew's `bin` folder; `brew upgrade` updates it.
+- The script downloads the release's archive for your system, checks it against the release's `checksums.txt`
+  before installing anything, and puts `burner` in `~/.local/bin`, as you, without root. `BURNER_VERSION=v0.1.0`
+  takes a given release, `BURNER_BIN_DIR` another folder. It works on a Mac too.
+- [Security](security.md#what-you-install) says how to check a download, and why macOS would refuse burner
+  without the cask's help.
 
 Until then, [build it](../CONTRIBUTING.md#building) or use a build you were given, and put it on your `PATH`:
 
@@ -44,10 +51,10 @@ If it prints nothing, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's
 
 ```console
 $ burner version
-burner fbbab5f
+burner 0.0.1-snapshot (commit 66f0d4f, built 2026-12-01 23:44 UTC)
 ```
 
-Your build prints its own version.
+That is a test build's; a release prints its version (`0.1.0`), the commit it was built from and when.
 
 ## 2. Check what burner sees
 
@@ -152,7 +159,7 @@ it, and the job runs. [Writing workflows](workflows.md) says what the container 
 ```console
 $ burner status
 burner runs here: process 2628 under systemd, since 2026-11-30 22:36:57, machine mybox-5c3d.
-Its build: burner fbbab5f, /home/you/.local/bin/burner (SHA-256 15756a088a9a…).
+Its build: burner 0.0.1-snapshot (commit 66f0d4f, built 2026-12-01 23:44 UTC), /home/you/.local/bin/burner (SHA-256 f95e96c26728…).
 GitHub token: the one set with burner token set, from the file; it expires on 6 December 2026, in 5 days.
 Runner 2.338.2 (ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300). Releases checked 1m0s ago, next in 23h59m0s.
 Each job's container gets 4 CPUs and 4g of memory.

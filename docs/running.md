@@ -59,8 +59,10 @@ sending jobs to a runner 30 days behind). Nothing in your templates needs updati
 
 ## Upgrading
 
-Install the new binary, then `burner up`. With no job under way, burner restarts on it; with one, it says so and
-changes nothing: run `burner up` again once the job has ended. `burner status` shows the build that runs.
+Install the new binary (`brew upgrade burner`, or the install script again), then `burner up`. With no job under
+way, burner restarts on it; with one, it says so and changes nothing: run `burner up` again once the job has ended.
+`burner status` shows the build that runs. The service names Homebrew's link (`/opt/homebrew/bin/burner`), which
+`brew upgrade` points at the new version, so the old version's folder can go. burner never updates itself.
 
 ## Uninstalling
 
@@ -72,7 +74,7 @@ answer: it settles what is owed when it starts. The ledger is the only record of
 burner down            # stops the service, removes it and this machine's scale sets on GitHub
 burner token remove    # on a Mac, if you set one (on Linux it is in ~/.config/burner, removed below)
 rm -r ~/.config/burner ~/.local/state/burner
-rm ~/.local/bin/burner # or brew uninstall burner, once released
+rm ~/.local/bin/burner # or: brew uninstall --cask burner
 docker image rm …      # the two commands burner down printed
 ```
 
@@ -81,7 +83,7 @@ removes each: the runner image (about 1.8 GB), the network rule's image (about 2
 the runner's files for VMs (about 260 MB, in the state folder). Keep the runner image if something else of yours
 uses it.
 
-What may stay on GitHub: the scale sets of a burner stopped in the foreground (`burner run`, then Ctrl-C), and of a
-repository removed with `burner remove`. They are idle: no runner, no job. `burner down` removes this machine's
-scale sets for the repositories served at that moment, also for a burner that only ran in the foreground. For a
-repository removed already: serve it again (`burner add`), run `burner down`, then `burner remove` it.
+`burner down` removes this machine's scale sets from GitHub, those of a burner that only ran in the foreground
+(`burner run`, then Ctrl-C) too, and asks GitHub after each whether it is gone. A line that says "not confirmed"
+names one GitHub still listed: run `burner down` again before removing the state folder, which holds the list of
+them (`registered.json`).
