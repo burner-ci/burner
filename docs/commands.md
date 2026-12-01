@@ -35,7 +35,8 @@ burner remove [owner/name | --id N]
 ```
 
 Stops serving a repository. With no name, the checkout's. `--id N` takes the entry by the number `burner list`
-shows, without asking GitHub (for a repository deleted or renamed since).
+shows, without asking GitHub which repository has the name (for a repository deleted or renamed since). Its scale
+sets are then looked up by that number too: a name given since to another repository is never mistaken for it.
 
 ```console
 $ burner remove octo/demo

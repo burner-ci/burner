@@ -21,6 +21,15 @@ type fakeRemover struct {
 	sets    map[string]bool // "owner/name queue"
 	notGone map[string]bool
 	asked   []string
+	ids     map[int64]string // the repository's name now, by ID; absent: no such repository
+}
+
+func (f *fakeRemover) RepoByID(_ context.Context, id int64) (forge.Repo, error) {
+	name, ok := f.ids[id]
+	if !ok {
+		return forge.Repo{}, fmt.Errorf("repository %d: %w", id, forge.ErrNoRepo)
+	}
+	return forge.ParseRepo(name)
 }
 
 func (f *fakeRemover) RemoveQueue(_ context.Context, r forge.Repo, name string) (bool, error) {
@@ -51,10 +60,10 @@ func writeServed(t *testing.T, dir string, repos ...config.Repo) {
 // starts, and the list then names what is served now.
 func TestStartRemovesWhatIsNoLongerServed(t *testing.T) {
 	state := t.TempDir()
-	SaveRegistered(state, []Registration{{"octo/old", "burner-linux-m"}, {"octo/demo", "burner-linux-m"}})
+	SaveRegistered(state, []Registration{{Repo: "octo/old", Queue: "burner-linux-m"}, {Repo: "octo/demo", Queue: "burner-linux-m"}})
 	f := &fakeRemover{sets: map[string]bool{"octo/old burner-linux-m": true, "octo/demo burner-linux-m": true}}
 	var log strings.Builder
-	cur := []Registration{{"octo/demo", "burner-linux-m"}}
+	cur := []Registration{{Repo: "octo/demo", Queue: "burner-linux-m"}}
 	if err := settleRegistered(context.Background(), f, state, cur, printer{&log}); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +78,7 @@ func TestStartRemovesWhatIsNoLongerServed(t *testing.T) {
 		t.Fatal(got)
 	}
 	// One GitHub still lists stays on the list, to be asked again.
-	SaveRegistered(state, []Registration{{"octo/old", "burner-linux-m"}})
+	SaveRegistered(state, []Registration{{Repo: "octo/old", Queue: "burner-linux-m"}})
 	f.sets["octo/old burner-linux-m"] = true
 	f.notGone = map[string]bool{"octo/old burner-linux-m": true}
 	settleRegistered(context.Background(), f, state, cur, printer{&log})
@@ -91,9 +100,10 @@ func TestForget(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(state, "machine"), []byte("m\n"), 0o600)
 	writeServed(t, cfg, config.Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux", "macos"}})
-	SaveRegistered(state, []Registration{{"octo/gone", "burner-linux-m"}})
+	SaveRegistered(state, []Registration{{Repo: "octo/gone", Queue: "burner-linux-m"}})
 	f := &fakeRemover{sets: map[string]bool{"octo/demo burner-linux-m": true, "octo/demo burner-macos-m": true,
-		"octo/gone burner-linux-m": true}, notGone: map[string]bool{"octo/demo burner-macos-m": true}}
+		"octo/gone burner-linux-m": true}, notGone: map[string]bool{"octo/demo burner-macos-m": true},
+		ids: map[int64]string{1: "octo/demo"}}
 	res, err := Forget(context.Background(), f, cfg, state, nil, "darwin", "arm64")
 	if err != nil || len(res) != 3 {
 		t.Fatal(res, err)
@@ -112,13 +122,15 @@ func TestForget(t *testing.T) {
 			t.Fatalf("%q not in:\n%s", w, all)
 		}
 	}
-	// The list keeps only what isn't confirmed gone.
-	if got, _ := LoadRegistered(state); len(got) != 0 {
-		t.Fatal("not listed before, and not confirmed: burner down asks again by the config", got)
+	// The list keeps what isn't confirmed gone, that found from the config
+	// too: burner down asks again even once the config no longer names it.
+	if got, _ := LoadRegistered(state); len(got) != 1 || got[0].Queue != "burner-macos-m" {
+		t.Fatal(got)
 	}
 	// Only one repository: the others' scale sets stay.
-	f = &fakeRemover{sets: map[string]bool{"octo/demo burner-linux-m": true, "octo/other burner-linux-m": true}}
-	SaveRegistered(state, []Registration{{"octo/other", "burner-linux-m"}, {"octo/demo", "burner-linux-m"}})
+	f = &fakeRemover{sets: map[string]bool{"octo/demo burner-linux-m": true, "octo/other burner-linux-m": true},
+		ids: map[int64]string{1: "octo/demo"}}
+	SaveRegistered(state, []Registration{{Repo: "octo/other", Queue: "burner-linux-m"}, {Repo: "octo/demo", Queue: "burner-linux-m"}})
 	only := config.Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux"}}
 	if _, err := Forget(context.Background(), f, cfg, state, &only, "linux", "amd64"); err != nil {
 		t.Fatal(err)
@@ -132,8 +144,48 @@ func TestForget(t *testing.T) {
 }
 
 func TestWordsOfAnError(t *testing.T) {
-	u := Unregistered{Registration: Registration{"octo/demo", "q"}, Found: true, Err: errors.New("GitHub answers 502")}
+	u := Unregistered{Registration: Registration{Repo: "octo/demo", Queue: "q"}, Found: true, Err: errors.New("GitHub answers 502")}
 	if w := u.Words(); !strings.HasPrefix(w, "Not removed from GitHub: the scale set q of octo/demo: GitHub answers 502.") {
 		t.Fatal(w)
+	}
+}
+
+// A repository renamed, and its old name given to another: the scale set is
+// asked of the repository by its ID, under its new name, and the other
+// repository's is left alone. One GitHub no longer has is gone with it.
+func TestUnregisterByID(t *testing.T) {
+	f := &fakeRemover{sets: map[string]bool{"octo/new burner-linux-m": true, "octo/demo burner-linux-m": true},
+		ids: map[int64]string{1: "octo/new"}}
+	res := Unregister(context.Background(), f, []Registration{
+		{Repo: "octo/demo", RepoID: 1, Queue: "burner-linux-m"},
+		{Repo: "octo/deleted", RepoID: 2, Queue: "burner-linux-m"},
+	})
+	if f.sets["octo/new burner-linux-m"] || !f.sets["octo/demo burner-linux-m"] {
+		t.Fatal(f.sets)
+	}
+	if !res[0].Gone() || !res[0].Found || !res[1].Gone() || !res[1].NoRepo {
+		t.Fatalf("%+v", res)
+	}
+	if w := res[1].Words(); !strings.Contains(w, "GitHub has no repository 2") {
+		t.Fatal(w)
+	}
+}
+
+// Nothing is deleted while a burner runs, or starts, here.
+func TestForgetUnderARunningBurner(t *testing.T) {
+	cfg, state := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(state, "machine"), []byte("m\n"), 0o600)
+	writeServed(t, cfg, config.Repo{Name: "octo/demo", ID: 1, Forge: "github", Envs: []string{"linux"}})
+	release, err := Lock(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	f := &fakeRemover{sets: map[string]bool{"octo/demo burner-linux-m": true}, ids: map[int64]string{1: "octo/demo"}}
+	if _, err := Forget(context.Background(), f, cfg, state, nil, "linux", "amd64"); !errors.Is(err, ErrRunning) {
+		t.Fatal(err)
+	}
+	if len(f.asked) != 0 {
+		t.Fatal("asked GitHub under a running burner:", f.asked)
 	}
 }

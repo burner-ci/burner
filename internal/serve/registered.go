@@ -19,14 +19,21 @@ import (
 
 // Registration is a scale set this machine made, or may have made, on GitHub.
 type Registration struct {
-	Repo  string `json:"repo"`
-	Queue string `json:"queue"`
+	Repo   string `json:"repo"`    // its name when the scale set was made
+	RepoID int64  `json:"repo_id"` // GitHub's number for it: what is asked before a delete
+	Queue  string `json:"queue"`
 }
 
 func (r Registration) String() string { return fmt.Sprintf("the scale set %s of %s", r.Queue, r.Repo) }
 
 func (r Registration) same(o Registration) bool {
-	return strings.EqualFold(r.Repo, o.Repo) && r.Queue == o.Queue
+	if r.Queue != o.Queue {
+		return false
+	}
+	if r.RepoID > 0 && o.RepoID > 0 {
+		return r.RepoID == o.RepoID
+	}
+	return strings.EqualFold(r.Repo, o.Repo)
 }
 
 // registeredFile, in the state folder, lists the scale sets burner made here
@@ -81,7 +88,7 @@ func Without(regs, drop []Registration) []Registration {
 func RegistrationsOf(targets []engine.Target) []Registration {
 	var out []Registration
 	for _, t := range targets {
-		out = append(out, Registration{Repo: t.Repo.String(), Queue: t.Queue})
+		out = append(out, Registration{Repo: t.Repo.String(), RepoID: t.RepoID, Queue: t.Queue})
 	}
 	return Merge(out)
 }
@@ -104,17 +111,19 @@ type nopWriter struct{}
 func (nopWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 // QueueRemover removes a scale set by its name, and says whether it was
-// there (github.Forge).
+// there; and finds a repository by its ID (github.Forge).
 type QueueRemover interface {
 	RemoveQueue(ctx context.Context, r forge.Repo, name string) (found bool, err error)
+	RepoByID(ctx context.Context, id int64) (forge.Repo, error)
 }
 
 // Unregistered is what removing one scale set came to: gone (and confirmed
 // by GitHub) when Err is nil.
 type Unregistered struct {
 	Registration
-	Found bool
-	Err   error
+	Found  bool
+	NoRepo bool // GitHub has no repository of that ID now
+	Err    error
 }
 
 // Gone is a scale set GitHub no longer lists, removed now or before.
@@ -125,6 +134,8 @@ func (u Unregistered) Words() string {
 	switch {
 	case u.Err == nil && u.Found:
 		return fmt.Sprintf("Removed from GitHub: %s; GitHub no longer lists it.", u.Registration)
+	case u.Err == nil && u.NoRepo:
+		return fmt.Sprintf("Not on GitHub: %s: GitHub has no repository %d for burner's sign-in now (deleted, or out of its reach), and the scale sets went with it or can't be reached.", u.Registration, u.RepoID)
 	case u.Err == nil:
 		return fmt.Sprintf("Not on GitHub: %s (removed before, or never made).", u.Registration)
 	case errors.Is(u.Err, github.ErrNotConfirmed):
@@ -143,6 +154,18 @@ func Unregister(ctx context.Context, f QueueRemover, regs []Registration) []Unre
 			out = append(out, Unregistered{Registration: r, Err: err})
 			continue
 		}
+		// By its ID: the name the scale set was made under may be another
+		// repository's now, and the repository may have another name.
+		if r.RepoID > 0 {
+			repo, err = f.RepoByID(ctx, r.RepoID)
+			if errors.Is(err, forge.ErrNoRepo) {
+				out = append(out, Unregistered{Registration: r, NoRepo: true})
+				continue
+			} else if err != nil {
+				out = append(out, Unregistered{Registration: r, Err: err})
+				continue
+			}
+		}
 		found, err := f.RemoveQueue(ctx, repo, r.Queue)
 		out = append(out, Unregistered{Registration: r, Found: found, Err: err})
 	}
@@ -152,7 +175,10 @@ func Unregister(ctx context.Context, f QueueRemover, regs []Registration) []Unre
 // Forget removes this machine's scale sets for the repositories of served
 // (all of them when only is nil, else only's), and those the list in the
 // state folder holds, and keeps in the list what isn't confirmed gone. With
-// no machine name yet, burner never ran here: nothing was made.
+// no machine name yet, burner never ran here: nothing was made. It holds the
+// state folder's run lock throughout: a burner running or starting here
+// makes it refuse (ErrRunning), so nothing is deleted under one, and none
+// starts meanwhile.
 func Forget(ctx context.Context, f QueueRemover, configDir, stateDir string, only *config.Repo, goos, goarch string) ([]Unregistered, error) {
 	b, err := os.ReadFile(filepath.Join(stateDir, "machine"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -160,6 +186,11 @@ func Forget(ctx context.Context, f QueueRemover, configDir, stateDir string, onl
 	} else if err != nil {
 		return nil, err
 	}
+	release, err := Lock(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	machine := strings.TrimSpace(string(b))
 	served := &config.Served{}
 	if only != nil {
@@ -173,7 +204,12 @@ func Forget(ctx context.Context, f QueueRemover, configDir, stateDir string, onl
 	}
 	regs := listed
 	if only != nil {
-		regs = slices.DeleteFunc(slices.Clone(listed), func(r Registration) bool { return !strings.EqualFold(r.Repo, only.Name) })
+		regs = slices.DeleteFunc(slices.Clone(listed), func(r Registration) bool {
+			if r.RepoID > 0 && only.ID > 0 {
+				return r.RepoID != only.ID
+			}
+			return !strings.EqualFold(r.Repo, only.Name)
+		})
 	}
 	regs = Merge(regs, Registered(served, machine, goos, goarch))
 	results := Unregister(ctx, f, regs)
@@ -183,8 +219,11 @@ func Forget(ctx context.Context, f QueueRemover, configDir, stateDir string, onl
 			gone = append(gone, u.Registration)
 		}
 	}
-	if len(listed) > 0 || len(gone) > 0 {
-		if err := SaveRegistered(stateDir, Without(listed, gone)); err != nil {
+	// What wasn't confirmed gone is listed, those found from the config too:
+	// the config may no longer name them when burner down asks again.
+	keep := Without(Merge(listed, regs), gone)
+	if len(listed) > 0 || len(keep) > 0 {
+		if err := SaveRegistered(stateDir, keep); err != nil {
 			return results, err
 		}
 	}

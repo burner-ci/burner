@@ -382,3 +382,23 @@ func TestTokenExpiryIsOfOneToken(t *testing.T) {
 		t.Fatalf("%v %v", at, ok)
 	}
 }
+
+// A repository by its ID: its name now, or ErrNoRepo; an answer for another ID
+// is refused.
+func TestRepoByID(t *testing.T) {
+	c, _ := setup(t, map[string]answer{
+		byID:              ok(repoJSON("Octo/Renamed", "private", true)),
+		"/repositories/7": {status: 404, body: `{"message":"Not Found"}`},
+		"/repositories/8": ok(repoJSON("octo/other", "private", true)),
+	})
+	r, err := c.RepoByID(context.Background(), 1476798691)
+	if err != nil || r != (forge.Repo{Owner: "Octo", Name: "Renamed"}) {
+		t.Fatal(r, err)
+	}
+	if _, err := c.RepoByID(context.Background(), 7); !errors.Is(err, forge.ErrNoRepo) {
+		t.Fatal(err)
+	}
+	if _, err := c.RepoByID(context.Background(), 8); err == nil {
+		t.Fatal("took another repository's answer")
+	}
+}

@@ -285,13 +285,13 @@ func Run(ctx context.Context, o Options) (err error) {
 	if o.Targets != nil {
 		targets = o.Targets(machine, targets)
 	}
-	if len(targets) == 0 {
-		return errors.New("no repository is served here: burner add one first")
-	}
 	// The scale sets of a repository or an environment served no more are
 	// removed, and the ones about to be made are written down first.
 	if err := settleRegistered(ctx, f, o.StateDir, RegistrationsOf(targets), book); err != nil {
 		return fmt.Errorf("the list of scale sets made here: %w", err)
+	}
+	if len(targets) == 0 {
+		return errors.New("no repository is served here: burner add one first")
 	}
 	// What the targets need: the runner image for containers, the runner's
 	// files for each kind of VM.

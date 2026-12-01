@@ -57,6 +57,11 @@ func (f *Forge) Check(ctx context.Context, r forge.Repo) (forge.RepoInfo, error)
 	return f.API.Check(ctx, r)
 }
 
+// RepoByID is the repository of that ID, by the name GitHub gives it now.
+func (f *Forge) RepoByID(ctx context.Context, id int64) (forge.Repo, error) {
+	return f.API.RepoByID(ctx, id)
+}
+
 // tokenGuard refuses any request that carries the token to anything but the
 // API's scheme, host and port: the scale-set client makes requests of its own,
 // to several hosts, and this holds for each of them, redirects included.

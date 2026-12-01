@@ -380,3 +380,26 @@ func ptr(s *string) string {
 	}
 	return *s
 }
+
+// RepoByID is the repository GitHub gives that ID now, by its current name:
+// a repository renamed is found, and a name given since to another
+// repository isn't mistaken for it. forge.ErrNoRepo when GitHub has none this
+// credential can see.
+func (c *Client) RepoByID(ctx context.Context, id int64) (forge.Repo, error) {
+	if id <= 0 {
+		return forge.Repo{}, fmt.Errorf("no repository has the ID %d", id)
+	}
+	var repo struct {
+		ID       *int64  `json:"id"`
+		FullName *string `json:"full_name"`
+	}
+	if err := c.get(ctx, "/repositories/"+strconv.FormatInt(id, 10), &repo); errors.Is(err, errNotFound) {
+		return forge.Repo{}, fmt.Errorf("repository %d: %w", id, forge.ErrNoRepo)
+	} else if err != nil {
+		return forge.Repo{}, fmt.Errorf("repository %d: %w", id, err)
+	}
+	if repo.ID == nil || *repo.ID != id || repo.FullName == nil {
+		return forge.Repo{}, fmt.Errorf("repository %d: GitHub's answer isn't that repository's", id)
+	}
+	return forge.ParseRepo(*repo.FullName)
+}

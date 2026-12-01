@@ -42,7 +42,7 @@ archive=burner_${os}_${arch}.tar.gz
 if command -v curl >/dev/null 2>&1; then
 	fetch() { curl -fsSL --proto '=https,file' --tlsv1.2 -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-	fetch() { wget -q --https-only -O "$2" "$1"; }
+	fetch() { wget -q -O "$2" "$1"; }
 else
 	die "neither curl nor wget is installed"
 fi
