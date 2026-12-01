@@ -951,11 +951,17 @@ func TestShare(t *testing.T) {
 	if len(f.calls) != calls {
 		t.Fatal("Docker was asked when the environment was made")
 	}
+	if cpus, _ := shared.KnownLimits(); cpus != "" {
+		t.Fatalf("CPUs known before Docker was asked: %q", cpus)
+	}
 	f.info = "18"
 	if cpus, _ := shared.Limits(context.Background()); cpus != "9" {
 		t.Fatal(cpus)
 	}
 	shared.Limits(context.Background())
+	if cpus, mem := shared.KnownLimits(); cpus != "9" || mem != "4g" {
+		t.Fatal(cpus, mem)
+	}
 	asked := 0
 	for _, c := range f.calls[calls:] {
 		if c[0] == "info" {
@@ -990,4 +996,45 @@ func TestShare(t *testing.T) {
 	if !strings.Contains(made, "--cpus 9") || !strings.Contains(made, "--memory 6g") {
 		t.Fatalf("the job's container was made with %q", made)
 	}
+}
+
+// Reading the limits never waits on Docker: KnownLimits answers while Limits
+// still asks.
+func TestKnownLimitsDoesntWait(t *testing.T) {
+	f := newFake(t)
+	release := make(chan struct{})
+	f.before = func(args []string) {
+		if args[0] == "info" {
+			<-release
+		}
+	}
+	d := New(Options{HostAddrs: noAddrs, Docker: &unlocked{f}, Places: 2})
+	go d.Limits(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	done := make(chan struct{})
+	go func() { d.KnownLimits(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("KnownLimits waited for Docker")
+	}
+	close(release)
+}
+
+// unlocked lets the fake's before-hook block without holding the fake's lock.
+type unlocked struct{ f *fakeDocker }
+
+func (u *unlocked) Run(ctx context.Context, args, extra []string, in io.Reader, out, errw io.Writer) error {
+	u.f.mu.Lock()
+	b := u.f.before
+	u.f.mu.Unlock()
+	if b != nil {
+		b(args)
+	}
+	u.f.mu.Lock()
+	saved := u.f.before
+	u.f.before = nil
+	u.f.mu.Unlock()
+	defer func() { u.f.mu.Lock(); u.f.before = saved; u.f.mu.Unlock() }()
+	return u.f.Run(ctx, args, extra, in, out, errw)
 }

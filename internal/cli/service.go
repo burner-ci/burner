@@ -71,6 +71,13 @@ func status(ctx context.Context, args []string, d Deps) error {
 		return nil
 	}
 	fmt.Fprintf(w, "burner runs here: process %d %s, since %s, machine %s.\n", s.PID, how, s.Started.Format(time.DateTime), s.Machine)
+	if s.Version != "" {
+		sum := s.BinarySum
+		if len(sum) > 12 {
+			sum = sum[:12]
+		}
+		fmt.Fprintf(w, "Its build: burner %s, %s (SHA-256 %s…).\n", s.Version, s.Binary, sum)
+	}
 	if c, bad := binaryCheck(d, s); bad {
 		fmt.Fprintf(w, "Note: %s.\n", c.Detail)
 	}
@@ -104,6 +111,13 @@ func status(ctx context.Context, args []string, d Deps) error {
 	var pools []string
 	for _, p := range s.Pools {
 		pools = append(pools, fmt.Sprintf("%s %d of %d", p.Name, p.Used, p.Size))
+	}
+	if s.ContainerCPUs != "" {
+		unit := "CPUs"
+		if s.ContainerCPUs == "1" {
+			unit = "CPU"
+		}
+		fmt.Fprintf(w, "Each job's container gets %s %s and %s of memory.\n", s.ContainerCPUs, unit, s.ContainerMemory)
 	}
 	if len(pools) > 0 {
 		fmt.Fprintf(w, "Places taken: %s.", strings.Join(pools, ", "))
