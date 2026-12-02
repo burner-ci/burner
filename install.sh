@@ -34,8 +34,10 @@ provenance() {
 		say "provenance not checked: gh isn't installed (gh attestation verify checks it)"
 		return 0
 	fi
-	if ! gh auth status >/dev/null 2>&1; then
-		say "provenance not checked: gh isn't signed in (gh auth login)"
+	# Whether gh holds a credential for github.com, asked of gh alone: a
+	# network that fails later fails the check, not skips it.
+	if ! gh auth token --hostname github.com >/dev/null 2>&1; then
+		say "provenance not checked: gh isn't signed in to github.com (gh auth login)"
 		return 0
 	fi
 	if out=$(gh attestation verify "$1" --repo burner-ci/burner \

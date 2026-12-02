@@ -402,3 +402,15 @@ func TestRunnerImageDigestChangedWhileAFileWaits(t *testing.T) {
 		t.Fatalf("2.339.0's image changed and wasn't said: %+v", st)
 	}
 }
+
+func TestImageRelease(t *testing.T) {
+	for ref, want := range map[string]string{
+		"ghcr.io/actions/actions-runner:2.338.2@sha256:" + strings.Repeat("a", 64): "2.338.2",
+		"localhost:5000/actions-runner@sha256:" + strings.Repeat("a", 64):          "",
+		"": "",
+	} {
+		if got := imageRelease(ref); got != want {
+			t.Errorf("%q: %q, want %q", ref, got, want)
+		}
+	}
+}

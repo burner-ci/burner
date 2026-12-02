@@ -150,6 +150,9 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 			errs = append(errs, fmt.Sprintf("the runner image %s can't be had: %v", rel.Version, perr))
 		} else {
 			w.mu.Lock()
+			if w.st.ImageVersion == "" {
+				w.st.ImageVersion = imageRelease(cur) // a state written before it was kept
+			}
 			switch {
 			case cur != "" && w.st.ImageVersion == rel.Version:
 				// The same release under another digest: taken, as GitHub
@@ -331,4 +334,17 @@ func FetchTarballs(ctx context.Context, rel runner.Release, stateDir string, kin
 		}
 	}
 	return out
+}
+
+// imageRelease is the release an image reference names
+// (ghcr.io/actions/actions-runner:2.338.2@sha256:…), or "".
+func imageRelease(ref string) string {
+	name, _, ok := strings.Cut(ref, "@")
+	if !ok {
+		return ""
+	}
+	if i := strings.LastIndex(name, ":"); i >= 0 && !strings.Contains(name[i:], "/") {
+		return name[i+1:]
+	}
+	return ""
 }
