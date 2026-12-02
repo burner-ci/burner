@@ -34,8 +34,9 @@ type standIn struct {
 	nextID         int
 	capacities     []int // every X-ScaleSetMaxCapacity, in order
 	acked          []int
-	sessions       int // sessions opened
-	closed         int // sessions closed
+	sessions       int   // sessions opened
+	closed         int   // sessions closed
+	closedIDs      []int // the number of each session closed, in order (the first opened is 1)
 	ignoreNoUpdate bool
 	hangAck        chan struct{} // set: every ack waits for it
 	ackWaits       int
@@ -233,6 +234,8 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 			if len(parts) == 6 && parts[5] == ss.session {
 				ss.session = ""
 				s.closed++
+				n, _ := strconv.Atoi(parts[5][len(parts[5])-12:])
+				s.closedIDs = append(s.closedIDs, n)
 			}
 			w.WriteHeader(204)
 		}
@@ -461,8 +464,18 @@ func TestWatchSessions(t *testing.T) {
 	nextKind(t, evB, forge.EventSessionHeld)
 	stopA()
 	<-doneA
-	if _, _, opened, closed := s.snapshot(); opened != 1 || closed != 1 {
+	// A's session was closed when A stopped. B, retrying every millisecond
+	// here, may already have opened its own: that is right, not a second
+	// session of A's (found on main's CI, 2026-12-02, and made to happen
+	// every time by holding the stand-in's answer to A's close).
+	if _, _, opened, closed := s.snapshot(); closed != 1 || opened < 1 || opened > 2 {
 		t.Fatalf("opened %d, closed %d", opened, closed)
+	}
+	s.mu.Lock()
+	aClosed := s.closedIDs
+	s.mu.Unlock()
+	if len(aClosed) != 1 || aClosed[0] != 1 {
+		t.Fatalf("the session closed isn't A's: %v", aClosed)
 	}
 	if e := nextKind(t, evB, forge.EventStats); !e.Fresh {
 		t.Fatal("not fresh")
