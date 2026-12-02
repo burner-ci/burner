@@ -1,0 +1,78 @@
+# burner's release: GoReleaser v2. The release workflow runs it on a v* tag;
+# CI runs it as a snapshot, which publishes nothing.
+version: 2
+
+project_name: burner
+
+builds:
+  - id: burner
+    main: ./cmd/burner
+    binary: burner
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux]
+    goarch: [arm64, amd64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .ShortCommit }} -X main.date={{ .Date }}
+    # The files' times in the archives are the commit's.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: burner
+    formats: [tar.gz]
+    # No version in the name: releases/latest/download/burner_linux_amd64.tar.gz
+    # is the latest release's, which the install script fetches.
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE, README.md, CHANGELOG.md]
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  disable: true # the release notes are CHANGELOG.md's section, written by hand
+
+release:
+  github:
+    owner: burner-ci
+    name: burner
+  prerelease: auto
+  # The install script, so its URL is the release's own: an install script
+  # changed on main reaches no one until a release carries it.
+  extra_files:
+    - glob: ./install.sh
+
+homebrew_casks:
+  - name: burner
+    repository:
+      owner: burner-ci
+      name: homebrew-tap
+      # A fine-grained token that can write to that one repository only: the
+      # workflow's own token can't reach another repository.
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Casks
+    homepage: https://github.com/burner-ci/burner
+    description: Self-hosted GitHub Actions runners that are used once
+    license: MIT
+    binaries: [burner]
+    commit_author:
+      name: burner-ci release
+      email: noreply@github.com
+    commit_msg_template: "burner {{ .Tag }}"
+    # A pre-release (v0.2.0-rc.1) doesn't change the cask.
+    skip_upload: auto
+    # The binaries aren't signed by Apple's notary service: Homebrew marks a
+    # cask's files as downloaded (com.apple.quarantine), and macOS then
+    # refuses to run burner, or holds it before it starts when no one is at
+    # the screen to answer. The mark is taken off burner's binary only; the
+    # cask's checksum has checked the download. Tested on macOS 26.6.
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-d", "com.apple.quarantine", "#{staged_path}/burner"], must_succeed: false
+          end

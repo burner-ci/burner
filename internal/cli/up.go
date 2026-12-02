@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/burner-ci/burner/internal/api"
+	"github.com/burner-ci/burner/internal/config"
 	"github.com/burner-ci/burner/internal/ledger"
 	"github.com/burner-ci/burner/internal/logbook"
 	"github.com/burner-ci/burner/internal/service"
@@ -44,8 +45,10 @@ type Host struct {
 	// StopTotal is the longest burner takes to stop under a service manager.
 	StopTotal func(service string) time.Duration
 	// Forget removes what burner registered with GitHub for this machine (its
-	// scale sets), once the service is gone; it says what it removed.
-	Forget func(ctx context.Context) ([]string, error)
+	// scale sets), once no burner runs here: of every repository served, or of
+	// only that one. Each line says what came of one scale set, and whether
+	// GitHub confirmed it gone.
+	Forget func(ctx context.Context, only *config.Repo) ([]string, error)
 	// Kept says what down leaves on this machine as a cache, each with its
 	// size and the command that removes it.
 	Kept func(ctx context.Context) []string
@@ -348,12 +351,12 @@ func printLedger(d Deps) {
 // this machine, and how to remove it.
 func forget(ctx context.Context, d Deps) {
 	if d.Host.Forget != nil {
-		gone, err := d.Host.Forget(ctx)
-		for _, g := range gone {
-			fmt.Fprintf(d.Stdout, "Removed from GitHub: %s.\n", g)
+		lines, err := d.Host.Forget(ctx, nil)
+		for _, l := range lines {
+			fmt.Fprintln(d.Stdout, l)
 		}
 		if err != nil {
-			fmt.Fprintf(d.Stdout, "Not removed from GitHub: %v (burner up uses it again; it takes no job meanwhile).\n", err)
+			fmt.Fprintf(d.Stdout, "Not removed from GitHub: %v (burner down tries again).\n", err)
 		}
 	}
 	if d.Host.Kept == nil {

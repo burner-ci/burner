@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/burner-ci/burner/internal/api"
 	"github.com/burner-ci/burner/internal/config"
 	"github.com/burner-ci/burner/internal/forge"
 	"github.com/burner-ci/burner/internal/fsys"
@@ -450,8 +451,6 @@ func remove(ctx context.Context, args []string, d Deps) error {
 	if _, err := load(d); err != nil {
 		return err
 	}
-	tail := ". A job under way finishes; the runners and instances burner made for it are removed by its service, " +
-		"from its ledger."
 	if p.id != 0 {
 		var removed config.Repo
 		err := config.UpdateServed(d.FS, d.ConfigDir, func(s *config.Served) error {
@@ -466,7 +465,8 @@ func remove(ctx context.Context, args []string, d Deps) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(d.Stdout, "No longer serving %s (repository %d) here%s\n", removed.Name, removed.ID, tail)
+		fmt.Fprintf(d.Stdout, "No longer serving %s (repository %d) here.\n", removed.Name, removed.ID)
+		unregister(ctx, d, removed)
 		return nil
 	}
 	repo, err := repoArg(ctx, p.repo, d)
@@ -519,8 +519,40 @@ func remove(ctx context.Context, args []string, d Deps) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(d.Stdout, "No longer serving %s (repository %d%s) here%s\n", repo, removed.ID, how, tail)
+	fmt.Fprintf(d.Stdout, "No longer serving %s (repository %d%s) here.\n", repo, removed.ID, how)
+	unregister(ctx, d, removed)
 	return nil
+}
+
+// unregister removes a removed repository's scale sets from GitHub, once no
+// burner here serves it: a running burner keeps serving it, and would make a
+// scale set deleted under it again, until it starts again without it.
+func unregister(ctx context.Context, d Deps, removed config.Repo) {
+	if d.Service.Client != nil {
+		if s, err := d.Service.Client.Status(ctx); err == nil && s.Service == "" {
+			fmt.Fprintf(d.Stdout, "The burner running here in the foreground (process %d) serves it until it stops: Ctrl-C "+
+				"stops it; burner run again then removes its scale set from GitHub, or burner down does.\n", s.PID)
+			return
+		} else if err == nil {
+			fmt.Fprintf(d.Stdout, "The burner running here (process %d) serves it until it starts again: burner up restarts "+
+				"it without it (a job under way finishes first) and removes its scale set from GitHub. If it was the last "+
+				"repository served, burner down does.\n", s.PID)
+			return
+		} else if !errors.Is(err, api.ErrNotRunning) {
+			fmt.Fprintf(d.Stdout, "Its scale set stays on GitHub: %v. burner down removes it.\n", err)
+			return
+		}
+	}
+	if d.Host.Forget == nil {
+		return
+	}
+	lines, err := d.Host.Forget(ctx, &removed)
+	for _, l := range lines {
+		fmt.Fprintln(d.Stdout, l)
+	}
+	if err != nil {
+		fmt.Fprintf(d.Stdout, "Its scale set may stay on GitHub: %v. burner down tries again.\n", err)
+	}
 }
 
 func list(args []string, d Deps) error {

@@ -136,6 +136,8 @@ In the state folder:
 - `journal.jsonl`: the jobs that ended, for `burner status`.
 - `machine`: this machine's name in GitHub, made once.
 - `runner.json`: the runner release in use.
+- `registered.json`: the scale sets burner made on GitHub and hasn't removed. When burner starts, it removes those of
+  a repository or an environment no longer served.
 - `run.lock`, `ledger.lock`: one burner at a time.
 
 ### A second burner, for a test

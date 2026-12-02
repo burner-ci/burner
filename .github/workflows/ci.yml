@@ -53,3 +53,38 @@ jobs:
         env:
           BURNER_TEST_HOST_ADDR: 192.88.98.77
         run: go test -tags docker -count=1 -v ./internal/env/docker
+
+  # The release's build, as a snapshot that publishes nothing, and the install
+  # script run against it: on Linux only (macOS minutes cost ten times more),
+  # on GitHub's x86 runner, the architecture the Mac can't run.
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: shellcheck install.sh
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean
+        env:
+          HOMEBREW_TAP_TOKEN: unused # a snapshot writes the cask to dist/ only
+      - name: install from the snapshot
+        run: |
+          BURNER_DOWNLOAD="file://$PWD/dist" BURNER_BIN_DIR="$RUNNER_TEMP/bin" sh install.sh
+          "$RUNNER_TEMP/bin/burner" version | tee version.txt
+          grep -Eq '^burner [0-9.]+-snapshot \(commit [0-9a-f]{7,}, built ' version.txt
+      - name: a tampered archive is refused, and nothing installed
+        run: |
+          cp -R dist "$RUNNER_TEMP/bad"
+          printf x >> "$RUNNER_TEMP/bad/burner_linux_amd64.tar.gz"
+          if BURNER_DOWNLOAD="file://$RUNNER_TEMP/bad" BURNER_BIN_DIR="$RUNNER_TEMP/bin2" sh install.sh; then
+            echo "installed from a tampered archive"; exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/bin2/burner"

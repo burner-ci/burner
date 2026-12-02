@@ -13,3 +13,7 @@ The first version.
 - A service: a LaunchAgent on macOS, a systemd user service on Linux.
 - `status`, `logs`, `doctor`, `env check`, and an attention list with a command to run when it changes.
 - A fine-grained token in the keychain or a file, or gh's sign-in.
+- `burner down` and `burner remove` take this machine's scale sets off GitHub and ask GitHub afterwards whether each
+  is gone.
+- Installed with Homebrew (a cask) or a script that checks the download; archives for macOS and Linux, arm64 and
+  amd64, with checksums and build provenance.

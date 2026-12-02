@@ -94,6 +94,30 @@ While a job runs, the runner in its instance holds the credential it talks to Gi
 the same user, can read it. Tried on a real job: taken from the instance while the job ran, it worked; after the
 job, GitHub refused it. It serves the job it came with and nothing after.
 
+## What you install
+
+Each release has an archive per system, and `checksums.txt` with their SHA-256.
+
+- **The install script** downloads the archive and `checksums.txt` from the same release, and installs nothing
+  unless the archive's SHA-256 is the one listed. That proves the download is whole, not who made it: someone who
+  could change the release's files could change both.
+- **Homebrew** checks the archive against the SHA-256 written in the cask, in the tap `burner-ci/homebrew-tap`.
+- **Who made it**: each release carries a signed statement of the workflow, commit and tag that built each
+  archive (GitHub's artifact attestation). Check one with
+  `gh attestation verify burner_linux_amd64.tar.gz -R burner-ci/burner`. GitHub makes these for public
+  repositories only, so this hasn't been tried on a real release yet: the first one will be.
+- **macOS**: the binaries aren't signed with an Apple Developer ID or notarized by Apple. macOS refuses to run a
+  file marked as downloaded (`com.apple.quarantine`) that Apple hasn't notarized; run from a script, the first run
+  of such a file waited before burner started, until it was killed (seen on macOS 26.6). Homebrew marks what a cask
+  installs, so burner's cask takes the mark off burner's binary once Homebrew has checked its SHA-256. The script
+  downloads with `curl`, which marks nothing. Either way Apple's own check of the binary doesn't run.
+- **The network rule's image** is built by the project from Alpine, pinned by digest, and a release of burner
+  pulls it by its digest: Docker checks what it gets. A build of burner from source before the first release
+  builds the same recipe on your machine instead (`burner-holder:…`, as `burner down` shows).
+- **GitHub's runner**: the container image is pulled by digest; the archive copied into VMs is checked against the
+  SHA-256 GitHub publishes with the release, outside the VM and again inside.
+- burner never updates itself: a new version is installed only by you.
+
 ## What burner doesn't protect against
 
 - **Your collaborators.** Whoever can push can run code here, as on any self-hosted runner.

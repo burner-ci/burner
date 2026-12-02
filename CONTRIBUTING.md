@@ -46,6 +46,32 @@ the code must be in the pages, and the other way round, and every link between t
 output shown in the pages comes from real runs; when burner's words change, run the command again and paste what it
 prints. Examples use the repository `octo/demo` and made-up machine names.
 
+## Releasing
+
+A release is built by `.github/workflows/release.yml` when a `v*` tag is pushed; GoReleaser
+(`.goreleaser.yaml`) makes the archives, `checksums.txt` and the Homebrew cask, and the workflow attests the
+archives. The release's notes are the version's section of `CHANGELOG.md`.
+
+1. **The network rule's image, when `internal/env/docker/holder.Dockerfile` changed or none is published yet.** Run
+   the `holder` workflow (Actions, holder, Run workflow). Its summary prints the line
+   `const HolderRef = "ghcr.io/burner-ci/burner-holder@sha256:…"`: put it in `internal/env/docker/docker.go` in a pull
+   request. The release workflow refuses to release without it. The first time, make the package public (the
+   organization's Packages, burner-holder, Package settings) and check that it can be pulled without signing in:
+   `docker logout ghcr.io; docker pull ghcr.io/burner-ci/burner-holder@sha256:…`.
+2. **The changelog**: the version's section in `CHANGELOG.md`.
+3. **The tag**, on main: `git tag v0.1.0 && git push origin v0.1.0`.
+4. **Check** the release: `gh attestation verify burner_linux_amd64.tar.gz -R burner-ci/burner` on a downloaded
+   archive, `brew install --cask burner-ci/tap/burner`, and the install script.
+
+To build what a release would, without publishing anything:
+
+```sh
+HOMEBREW_TAP_TOKEN=unused goreleaser release --snapshot --clean   # into dist/
+BURNER_DOWNLOAD=file://$PWD/dist BURNER_BIN_DIR=/tmp/b sh install.sh
+```
+
+CI does this on every pull request, on Linux.
+
 ## Changes
 
 One pull request for one change, with its tests. `gofmt` and `go vet` clean. Say in the description what you tried

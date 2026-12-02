@@ -31,7 +31,7 @@ not another job. A job in a VM reaches the internet, your machine's services tha
 Not available until the first release:
 
 ```sh
-brew install burner-ci/tap/burner                                                   # macOS
+brew install --cask burner-ci/tap/burner                                            # macOS
 curl -fsSL https://github.com/burner-ci/burner/releases/latest/download/install.sh | sh   # Linux
 ```
 
