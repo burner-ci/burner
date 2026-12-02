@@ -388,7 +388,7 @@ func holderName(h string) string { return h + "-holder" }
 // the digest. Empty until the image is first published; a burner built so
 // builds the image itself from holderDockerfile, and the release workflow
 // refuses to release it.
-const HolderRef = ""
+const HolderRef = "ghcr.io/burner-ci/burner-holder@sha256:84fef392652cb1cfb937d6d660566897d4dd99380f58758dc060e6c16c821f75"
 
 // HolderImage is the holder's image: HolderRef, or, without one, the image
 // built here from holderDockerfile and named for its text.
