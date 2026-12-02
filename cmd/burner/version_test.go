@@ -43,3 +43,12 @@ func TestBrewLink(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPseudoVersion(t *testing.T) {
+	for v, pseudo := range map[string]bool{"v0.0.0-20261202000504-568e37e87ed8": true, "v0.1.1-0.20261202000504-568e37e87ed8": true,
+		"v0.0.0-20261202000504-568e37e87ed8+dirty": true, "v0.1.0": false, "v0.1.0-rc.1": false} {
+		if pseudoRE.MatchString(v) != pseudo {
+			t.Errorf("%s: %v", v, !pseudo)
+		}
+	}
+}

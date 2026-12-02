@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -48,7 +49,7 @@ func buildWords() string {
 		// A go build or go install: Go's own record. Its time is the
 		// commit's, not the build's.
 		when = "committed"
-		if v == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		if v == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" && !pseudoRE.MatchString(bi.Main.Version) {
 			v = bi.Main.Version
 		}
 		dirty := false
@@ -71,6 +72,10 @@ func buildWords() string {
 	}
 	return describe(v, c, d, when)
 }
+
+// pseudoRE is Go's version for a commit that isn't a tagged release
+// (v0.0.0-20261202000504-568e37e87ed8): no version of burner's.
+var pseudoRE = regexp.MustCompile(`-(0\.)?[0-9]{14}-[0-9a-f]{12}(\+dirty)?$`)
 
 func describe(version, commit, date, when string) string {
 	switch {
