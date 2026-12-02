@@ -311,3 +311,47 @@ func TestRunnerFormsAreHadApart(t *testing.T) {
 		t.Fatalf("an image that couldn't be pulled kept the VM's runner back: %+v %v", tb, err)
 	}
 }
+
+// The same release under another digest: taken, logged, shown in status, and
+// cleared by a newer release.
+func TestRunnerImageDigestChanged(t *testing.T) {
+	var mu sync.Mutex
+	digest := "sha256:" + strings.Repeat("1", 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Write([]byte(`{"token":"t"}`))
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Docker-Content-Digest", digest)
+	}))
+	t.Cleanup(srv.Close)
+	rel := &fakeReleases{version: "2.338.2", published: time.Now()}
+	var logged []string
+	w := &runnerWatch{state: filepath.Join(t.TempDir(), "runner.json"), gh: rel, reg: runner.Images{Base: srv.URL},
+		att: attention.New(nil, nil), now: time.Now, ready: func(context.Context, string) error { return nil },
+		log: func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }}
+	first, _ := w.check(context.Background())
+	if w.status().ImageWas != "" {
+		t.Fatal("a first image isn't a change")
+	}
+	mu.Lock()
+	digest = "sha256:" + strings.Repeat("2", 64)
+	mu.Unlock()
+	second, _ := w.check(context.Background())
+	st := w.status()
+	if second == first || st.Image != second || st.ImageWas != first || st.ImageChanged.IsZero() {
+		t.Fatalf("%+v", st)
+	}
+	if !strings.Contains(strings.Join(logged, "\n"), "the runner image of release 2.338.2 changed: now "+second+" (was "+first+")") {
+		t.Fatal(logged)
+	}
+	rel.mu.Lock()
+	rel.version = "2.339.0"
+	rel.mu.Unlock()
+	w.check(context.Background())
+	if w.status().ImageWas != "" {
+		t.Fatal("a newer release keeps the note")
+	}
+}

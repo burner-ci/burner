@@ -36,6 +36,11 @@ type runnerState struct {
 	BehindSince time.Time `json:"behind_since,omitzero"`
 	CheckErr    string    `json:"check_error,omitempty"`
 	NextCheck   time.Time `json:"-"`
+	// ImageWas is the image used before GitHub gave the same version
+	// another digest, and ImageChanged when burner saw it: a release's image
+	// isn't expected to change, so it is said.
+	ImageWas     string    `json:"image_was,omitempty"`
+	ImageChanged time.Time `json:"image_changed,omitzero"`
 	// Tarballs are the runner's files for VMs, by platform (osx-arm64,
 	// linux-arm64): downloaded once to this machine, checked against
 	// GitHub's SHA-256, and copied into each clone (section 7).
@@ -92,7 +97,7 @@ func (w *runnerWatch) status() api.Runner {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return api.Runner{Version: w.st.Version, Image: w.st.Image, Latest: w.st.Latest, Checked: w.st.Checked,
-		CheckErr: w.st.CheckErr, NextCheck: w.st.NextCheck}
+		CheckErr: w.st.CheckErr, NextCheck: w.st.NextCheck, ImageWas: w.st.ImageWas, ImageChanged: w.st.ImageChanged}
 }
 
 // check asks for the newest release and its image, pulls it, and makes it the
@@ -142,6 +147,12 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 			errs = append(errs, fmt.Sprintf("the runner image %s can't be had: %v", rel.Version, perr))
 		} else {
 			w.mu.Lock()
+			if cur != "" && was == rel.Version {
+				// The same release under another digest: taken, as GitHub
+				// publishes it, and said.
+				w.st.ImageWas, w.st.ImageChanged = cur, w.now()
+				w.log("the runner image of release %s changed: now %s (was %s)", rel.Version, img, cur)
+			}
 			w.st.Image = img
 			w.mu.Unlock()
 		}
@@ -188,6 +199,7 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 		default:
 			if was != "" && was != rel.Version {
 				w.log("a newer runner: %s, from the next job (was %s)", rel.Version, was)
+				w.st.ImageWas, w.st.ImageChanged = "", time.Time{}
 			}
 			w.st.Version, w.st.BehindSince = rel.Version, time.Time{}
 		}

@@ -107,6 +107,10 @@ func status(ctx context.Context, args []string, d Deps) error {
 	if r.CheckErr != "" {
 		fmt.Fprintf(w, " The last check failed: %s.", r.CheckErr)
 	}
+	if r.ImageWas != "" {
+		fmt.Fprintf(w, " GitHub gave this release's image another digest on %s; it was %s.",
+			r.ImageChanged.Local().Format(time.DateTime), r.ImageWas)
+	}
 	fmt.Fprintln(w)
 	var pools []string
 	for _, p := range s.Pools {

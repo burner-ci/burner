@@ -58,8 +58,9 @@ goes through it with every command and what it prints.
 
 - Tested on real jobs: containers on a Mac and on Linux, Linux and macOS VMs on a Mac, the service under launchd and
   systemd, a kill, a logout and a restart with a job under way.
-- Not tested: an x86 machine, Podman, Docker on Linux without root (rootless), repositories of an organization,
-  more than one machine serving one repository.
+- Not tested: jobs on an x86 machine, Podman, repositories of an organization, more than one machine serving one
+  repository. Not supported yet: rootless Docker ([Security](docs/security.md#a-job-in-a-container)).
+- The macOS binaries aren't signed or notarized by Apple ([Security](docs/security.md#what-you-install)).
 - Not built: VMs through Tart (for Macs without VMPal), GitLab, Windows.
 
 ## More

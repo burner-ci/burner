@@ -71,6 +71,9 @@ type Runner struct {
 	Checked   time.Time `json:"checked,omitzero"`
 	CheckErr  string    `json:"check_error,omitempty"`
 	NextCheck time.Time `json:"next_check,omitzero"`
+	// ImageWas: the image used before the same version got another digest.
+	ImageWas     string    `json:"image_was,omitempty"`
+	ImageChanged time.Time `json:"image_changed,omitzero"`
 }
 
 // Pool is a pool's size and use.

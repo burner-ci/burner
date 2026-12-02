@@ -1,8 +1,9 @@
 name: release
 
 # A v* tag releases burner: the binaries for macOS and Linux, their checksums,
-# the install script, the Homebrew cask, and the build's provenance. Pushing
-# a tag is the release's only trigger.
+# the install script, the build's provenance, and (not for a pre-release) the
+# Homebrew cask. Pushing a tag is the release's only trigger; the release
+# environment only allows v* tags and needs its reviewer's approval.
 on:
   push:
     tags: ["v*"]
@@ -10,9 +11,52 @@ on:
 permissions: {}
 
 jobs:
-  release:
+  # Everything that runs code of the repository's but the build itself, in a
+  # job that can't sign and writes nothing.
+  check:
     runs-on: ubuntu-latest
-    # The environment holds HOMEBREW_TAP_TOKEN, and allows only v* tags.
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the tag's commit is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "the tag's commit isn't on main: nothing is released"; exit 1; }
+      # A release runs the published holder image by digest, never one built
+      # on the user's machine, and only one holder.yml built from main.
+      - name: the holder image is named by digest, and was attested by holder.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref=$(sed -n 's/^const HolderRef = "\(.*\)"$/\1/p' internal/env/docker/docker.go)
+          echo "$ref" | grep -Eq '^ghcr\.io/burner-ci/burner-holder@sha256:[0-9a-f]{64}$' || {
+            echo "HolderRef is empty: publish the holder image first (holder.yml) and name its digest"; exit 1; }
+          gh attestation verify "oci://$ref" --repo burner-ci/burner \
+            --signer-workflow burner-ci/burner/.github/workflows/holder.yml --source-ref refs/heads/main
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: the release notes are in CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v="${TAG#v}"; v="${v%%-*}"
+          awk -v v="$v" '/^## /{p = (index($0, "## " v " ") == 1 || $0 == "## " v)} p' CHANGELOG.md | grep -q . || {
+            echo "CHANGELOG.md has no section for $v"; exit 1; }
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    # The environment holds HOMEBREW_TAP_TOKEN, allows only v* tags, and
+    # waits for its reviewer.
     environment: release
     permissions:
       contents: write     # the GitHub release and its files
@@ -27,33 +71,40 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false # nothing restored into a release build
-      # A release runs the published holder image by digest, never one built
-      # on the user's machine.
-      - name: the holder image is named by digest
-        run: |
-          grep -Eq '^const HolderRef = "ghcr\.io/burner-ci/burner-holder@sha256:[0-9a-f]{64}"$' internal/env/docker/docker.go || {
-            echo "HolderRef is empty: publish the holder image first (holder.yml) and name its digest"; exit 1; }
-      - run: go vet ./...
-      - run: go test -count=1 ./...
-      # The release's notes are the version's section of CHANGELOG.md (a
-      # pre-release, v0.1.0-rc.1, takes 0.1.0's).
       - name: the release notes
         env:
           TAG: ${{ github.ref_name }}
         run: |
           v="${TAG#v}"; v="${v%%-*}"
           awk -v v="$v" '/^## /{p = (index($0, "## " v " ") == 1 || $0 == "## " v)} p' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          test -s "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+      # A draft: nothing is public until it is attested.
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: "~> v2"
+          version: v2.20.3
           args: release --clean --release-notes ${{ runner.temp }}/notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      # Provenance for every file the checksums name: gh attestation verify
-      # <file> -R burner-ci/burner checks one.
+      # Provenance for every file checksums.txt names, the install script
+      # included: gh attestation verify <file> --repo burner-ci/burner.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ./dist/checksums.txt
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --repo burner-ci/burner --draft=false
+      # The cask, once the release it points at is public; never for a
+      # pre-release (v0.2.0-rc.1).
+      - name: the Homebrew cask
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          path=Casks/burner.rb
+          sha=$(gh api "repos/burner-ci/homebrew-tap/contents/$path" --jq .sha 2>/dev/null || true)
+          gh api -X PUT "repos/burner-ci/homebrew-tap/contents/$path" \
+            -f message="burner $TAG" -f content="$(base64 -w0 dist/homebrew/Casks/burner.rb)" \
+            ${sha:+-f sha="$sha"} --jq .commit.html_url
