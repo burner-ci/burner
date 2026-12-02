@@ -1,0 +1,49 @@
+name: stress
+
+# Temporary: the whole suite twenty times on Linux, and TestWatchSessions
+# under its package's load, to find flaky tests. Not merged.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -race -count=1 ./... 2>&1 | tee test.log; exit "${PIPESTATUS[0]}"
+        shell: bash
+  watch-sessions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: the package 30 times, and the test 3000 times beside it
+        shell: bash
+        run: |
+          go test -race -c -o gh.test ./internal/forge/github
+          cd internal/forge/github
+          ( ../../../gh.test -test.count=30 > ../../../pkg.log 2>&1; echo "package exit $?" >> ../../../pkg.log ) &
+          for i in 1 2 3; do ../../../gh.test -test.run 'TestWatchSessions$' -test.count=1000 > ../../../ws$i.log 2>&1 & done
+          wait
+          cd ../../..
+          grep -hE "^--- FAIL|standin_test.go|^(PASS|FAIL)$|package exit" pkg.log ws*.log | sort | uniq -c
