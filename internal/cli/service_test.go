@@ -216,3 +216,28 @@ func TestStatusStarting(t *testing.T) {
 type starting struct{ running }
 
 func (starting) Status() api.Status { return api.Status{Format: api.Format, Starting: true, PID: 5} }
+
+// A runner image whose digest changed for the same release is said in status.
+func TestStatusImageChanged(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "bcli")
+	defer os.RemoveAll(dir)
+	ln, _ := api.Listen(dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go api.Serve(ctx, ln, imageChanged{running{}})
+	var out bytes.Buffer
+	d := Deps{Stdout: &out, Stderr: io.Discard, Service: Service{Client: api.Dial(dir)}}
+	Run(context.Background(), []string{"status"}, d)
+	if !strings.Contains(out.String(), "GitHub gave this release's image another digest on ") ||
+		!strings.Contains(out.String(), "; it was img-before.") {
+		t.Fatal(out.String())
+	}
+}
+
+type imageChanged struct{ running }
+
+func (r imageChanged) Status() api.Status {
+	s := r.running.Status()
+	s.Runner.ImageWas, s.Runner.ImageChanged = "img-before", time.Now()
+	return s
+}

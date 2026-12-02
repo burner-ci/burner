@@ -136,7 +136,8 @@ gh attestation verify "$f" --repo burner-ci/burner \
   downloads with `curl`, which marks nothing. Either way Apple's own check of the binary doesn't run.
 - **The network rule's image** is built by the project from Alpine, pinned by digest, and a release of burner
   pulls it by its digest: Docker checks what it gets. Its provenance:
-  `gh attestation verify oci://ghcr.io/burner-ci/burner-holder@sha256:… --repo burner-ci/burner`. A build of burner
+  `gh attestation verify oci://ghcr.io/burner-ci/burner-holder@sha256:… --repo burner-ci/burner
+  --signer-workflow burner-ci/burner/.github/workflows/holder.yml --source-ref refs/heads/main`. A build of burner
   from source before the image is published builds the same recipe on your machine instead (`burner-holder:…`, as
   `burner down` shows).
 - **GitHub's runner**: the container image is pulled by digest; the archive copied into VMs is checked against the

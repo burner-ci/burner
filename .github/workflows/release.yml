@@ -124,7 +124,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           path=Casks/burner.rb
-          sha=$(gh api "repos/burner-ci/homebrew-tap/contents/$path" --jq .sha 2>/dev/null || true)
+          # No cask yet answers 404, whose text gh prints even with --jq.
+          sha=$(gh api "repos/burner-ci/homebrew-tap/contents/$path" --jq .sha 2>/dev/null) || sha=
           gh api -X PUT "repos/burner-ci/homebrew-tap/contents/$path" \
             -f message="burner $TAG" -f content="$(base64 -w0 burner.rb)" \
             ${sha:+-f sha="$sha"} --jq .commit.html_url

@@ -425,7 +425,8 @@ From inside its VM, a job of %s reaches:
     network the Mac is connected to, with the machines on it.
 It doesn't reach this Mac's services that listen on localhost only, nor the other VMs (VMPal keeps them apart).
 burner takes your shared folders, the clipboard and forwarded ports out of the clone; VMPal's own shares stay in it
-(its folder for copying files into a VM, and on Linux its Rosetta files), which hold nothing of yours.
+(its folder for copying files into a VM, and on Linux its Rosetta files): they hold nothing of yours, but a job can
+leave files in VMPal's folder for its VM on this Mac.
 Whoever can push to %s, or have a pull request run there, can run such a job.
 `, strings.Join(envs, " or "), repo, repo)
 }

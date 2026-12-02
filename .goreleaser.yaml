@@ -46,6 +46,8 @@ release:
   prerelease: auto
   # Published by the workflow once it is attested.
   draft: true
+  # A run again after a failure replaces its draft, not adds one.
+  replace_existing_draft: true
   # The install script, so its URL is the release's own: an install script
   # changed on main reaches no one until a release carries it.
   extra_files:
