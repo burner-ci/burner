@@ -114,7 +114,9 @@ Each release has an archive per system, and `checksums.txt` with their SHA-256.
 - **Homebrew** checks the archive against the SHA-256 written in the cask, in the tap `burner-ci/homebrew-tap`.
 - **Who made it**: each release carries a signed statement of the workflow, commit and tag that built each file
   `checksums.txt` names, the install script included (GitHub's artifact attestation). The install script checks
-  it when `gh` is installed and signed in, and says when it couldn't.
+  it when `gh` is installed and signed in, stops if it doesn't check out, and says when it couldn't ask. It proves
+  the file was built by a workflow of `burner-ci/burner` from a `v*` tag; who can push such a tag is held to the
+  repository's administrators by a ruleset.
 
 To check a download yourself (here the Linux x86 archive of 0.1.0):
 

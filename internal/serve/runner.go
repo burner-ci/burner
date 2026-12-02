@@ -41,6 +41,9 @@ type runnerState struct {
 	// isn't expected to change, so it is said.
 	ImageWas     string    `json:"image_was,omitempty"`
 	ImageChanged time.Time `json:"image_changed,omitzero"`
+	// ImageVersion is the release Image is of: the image can be a newer
+	// release's than Version while a VM's file of that release can't be had.
+	ImageVersion string `json:"image_version,omitempty"`
 	// Tarballs are the runner's files for VMs, by platform (osx-arm64,
 	// linux-arm64): downloaded once to this machine, checked against
 	// GitHub's SHA-256, and copied into each clone (section 7).
@@ -147,13 +150,16 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 			errs = append(errs, fmt.Sprintf("the runner image %s can't be had: %v", rel.Version, perr))
 		} else {
 			w.mu.Lock()
-			if cur != "" && was == rel.Version {
+			switch {
+			case cur != "" && w.st.ImageVersion == rel.Version:
 				// The same release under another digest: taken, as GitHub
 				// publishes it, and said.
 				w.st.ImageWas, w.st.ImageChanged = cur, w.now()
 				w.log("the runner image of release %s changed: now %s (was %s)", rel.Version, img, cur)
+			default:
+				w.st.ImageWas, w.st.ImageChanged = "", time.Time{} // another release's image: a note of an earlier one goes
 			}
-			w.st.Image = img
+			w.st.Image, w.st.ImageVersion = img, rel.Version
 			w.mu.Unlock()
 		}
 	}
@@ -199,7 +205,6 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 		default:
 			if was != "" && was != rel.Version {
 				w.log("a newer runner: %s, from the next job (was %s)", rel.Version, was)
-				w.st.ImageWas, w.st.ImageChanged = "", time.Time{}
 			}
 			w.st.Version, w.st.BehindSince = rel.Version, time.Time{}
 		}

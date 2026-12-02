@@ -355,3 +355,50 @@ func TestRunnerImageDigestChanged(t *testing.T) {
 		t.Fatal("a newer release keeps the note")
 	}
 }
+
+// The image's release, not the runner's: a newer release's image pulled while
+// a VM's file of it can't be had, then that image's digest changes, is said.
+func TestRunnerImageDigestChangedWhileAFileWaits(t *testing.T) {
+	var mu sync.Mutex
+	digest := "sha256:" + strings.Repeat("1", 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Write([]byte(`{"token":"t"}`))
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Docker-Content-Digest", digest)
+	}))
+	t.Cleanup(srv.Close)
+	rel := &fakeReleases{version: "2.338.2", published: time.Now()}
+	fileFails := false
+	w := &runnerWatch{state: filepath.Join(t.TempDir(), "runner.json"), gh: rel, reg: runner.Images{Base: srv.URL},
+		att: attention.New(nil, nil), now: time.Now, ready: func(context.Context, string) error { return nil },
+		log: t.Logf, platforms: []string{"linux-arm64"}, dir: t.TempDir(),
+		fetch: func(_ context.Context, a runner.Asset, dir string) (string, error) {
+			if fileFails {
+				return "", errors.New("the download fails")
+			}
+			return filepath.Join(dir, "f"), nil
+		}}
+	w.check(context.Background())
+	fileFails = true
+	rel.mu.Lock()
+	rel.version = "2.339.0"
+	rel.mu.Unlock()
+	mu.Lock()
+	digest = "sha256:" + strings.Repeat("2", 64)
+	mu.Unlock()
+	b, _ := w.check(context.Background())
+	if st := w.status(); st.Version != "2.338.2" || st.ImageWas != "" {
+		t.Fatalf("a newer release's image isn't a change: %+v", st)
+	}
+	mu.Lock()
+	digest = "sha256:" + strings.Repeat("3", 64)
+	mu.Unlock()
+	c, _ := w.check(context.Background())
+	if st := w.status(); c == b || st.ImageWas != b {
+		t.Fatalf("2.339.0's image changed and wasn't said: %+v", st)
+	}
+}

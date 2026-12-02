@@ -23,6 +23,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # This check catches a tag put on the wrong commit by mistake. It can't
+      # stop a tag on a commit that carries its own release.yml without it:
+      # that is the tag ruleset's job (only admins create v* tags).
       - name: the tag's commit is on main
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
@@ -85,6 +88,11 @@ jobs:
           args: release --clean --release-notes ${{ runner.temp }}/notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cask
+          path: dist/homebrew/Casks/burner.rb
+          if-no-files-found: error
       # Provenance for every file checksums.txt names, the install script
       # included: gh attestation verify <file> --repo burner-ci/burner.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -95,10 +103,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: gh release edit "$TAG" --repo burner-ci/burner --draft=false
-      # The cask, once the release it points at is public; never for a
-      # pre-release (v0.2.0-rc.1).
-      - name: the Homebrew cask
-        if: ${{ !contains(github.ref_name, '-') }}
+
+  # The cask, once the release it points at is public; never for a
+  # pre-release (v0.2.0-rc.1). A job of its own: if the tap can't be written
+  # (an expired token), re-running it alone puts the cask there, without
+  # building the immutable release again.
+  cask:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cask
+      - name: the Homebrew cask, into burner-ci/homebrew-tap
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -106,5 +126,5 @@ jobs:
           path=Casks/burner.rb
           sha=$(gh api "repos/burner-ci/homebrew-tap/contents/$path" --jq .sha 2>/dev/null || true)
           gh api -X PUT "repos/burner-ci/homebrew-tap/contents/$path" \
-            -f message="burner $TAG" -f content="$(base64 -w0 dist/homebrew/Casks/burner.rb)" \
+            -f message="burner $TAG" -f content="$(base64 -w0 burner.rb)" \
             ${sha:+-f sha="$sha"} --jq .commit.html_url

@@ -18,21 +18,32 @@
 set -eu
 
 # provenance checks with gh that burner's release workflow built the
-# archive, and says so either way: without gh, or signed out, it can't.
+# archive. It is skipped, and said, only when it can't be asked: no gh, gh
+# signed out, a test's download, or BURNER_PROVENANCE=skip. Once asked, a
+# check that fails stops the install.
 provenance() {
 	if [ -n "${BURNER_DOWNLOAD:-}" ]; then
 		say "provenance not checked: a download from $BURNER_DOWNLOAD"
+		return 0
+	fi
+	if [ "${BURNER_PROVENANCE:-}" = skip ]; then
+		say "provenance not checked: BURNER_PROVENANCE=skip"
 		return 0
 	fi
 	if ! command -v gh >/dev/null 2>&1; then
 		say "provenance not checked: gh isn't installed (gh attestation verify checks it)"
 		return 0
 	fi
+	if ! gh auth status >/dev/null 2>&1; then
+		say "provenance not checked: gh isn't signed in (gh auth login)"
+		return 0
+	fi
 	if out=$(gh attestation verify "$1" --repo burner-ci/burner \
 		--signer-workflow burner-ci/burner/.github/workflows/release.yml 2>&1); then
 		say "provenance ok: built by burner-ci/burner's release workflow"
 	else
-		say "provenance not checked: gh attestation verify says: $(printf '%s' "$out" | tail -n 1)"
+		say "gh attestation verify says: $(printf '%s' "$out" | tail -n 1)"
+		die "the archive's provenance didn't check out: nothing was installed (if GitHub couldn't be reached, run this again; BURNER_PROVENANCE=skip installs on the checksum alone)"
 	fi
 }
 
