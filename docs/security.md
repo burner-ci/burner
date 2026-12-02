@@ -71,7 +71,11 @@ Tried from inside real jobs, on Docker Desktop on a Mac and on Docker on Ubuntu:
 container and the metadata address were all refused; the internet answered, by name and by address. Root inside the
 job couldn't remove the firewall.
 
-Not tested: OrbStack, Colima, Podman, rootless Docker, an x86 machine, a job that needs IPv6. Not covered: a Docker
+Rootless Docker isn't supported yet. burner gives each job a network that refuses traffic between containers
+(`enable_icc=false`), and rootless Docker can't enforce that: making the network fails, so no job runs. burner
+never runs a job without its rule. Tried on Ubuntu with rootless Docker 29.10.
+
+Not tested: OrbStack, Colima, Podman, an x86 machine, a job that needs IPv6. Not covered: a Docker
 daemon on another machine (`DOCKER_HOST`); a cloud machine's public address that isn't on any of its interfaces;
 an address the machine gets while a job runs. A job that needs one private address (a registry on your network)
 can't have it yet.
@@ -79,9 +83,15 @@ can't have it yet.
 ### A job in a VM
 
 The internet, your machine's services that listen on more than `localhost` (a development server on all addresses,
-file or screen sharing), and your local network (the router, the other machines on it). Not your machine's services
-that listen on `localhost` only, and not the other VMs. Nothing of your Mac is shared with the clone: burner takes
-shared folders, forwarded ports, the clipboard and VMPal's local VMs network out of each clone before it starts.
+file or screen sharing), and every network your Mac is on: your local network (the router, the other machines on
+it), and a VPN or Tailscale network the Mac is connected to, with the machines on it. Not your machine's services
+that listen on `localhost` only, and not the other VMs. Tested from inside real macOS and Linux VM jobs, Tailscale
+included.
+
+burner takes your shared folders, forwarded ports, the clipboard and VMPal's local VMs network out of each clone
+before it starts. VMPal's own shares stay, and burner can't remove them: on macOS its folder for files copied into a
+VM (`/Volumes/My Shared Files`, which a job can read and write), on Linux its Rosetta files (`/media/VMPal`, read
+only). They hold nothing of yours, but a job can leave files in VMPal's folder for that VM on your Mac.
 
 burner can't keep a VM to the internet alone: VMPal offers no network setting that does, and a firewall inside the
 VM would be the job's to remove (jobs have `sudo`). So `burner add` says what a VM job reaches and serves a
@@ -102,18 +112,34 @@ Each release has an archive per system, and `checksums.txt` with their SHA-256.
   unless the archive's SHA-256 is the one listed. That proves the download is whole, not who made it: someone who
   could change the release's files could change both.
 - **Homebrew** checks the archive against the SHA-256 written in the cask, in the tap `burner-ci/homebrew-tap`.
-- **Who made it**: each release carries a signed statement of the workflow, commit and tag that built each
-  archive (GitHub's artifact attestation). Check one with
-  `gh attestation verify burner_linux_amd64.tar.gz -R burner-ci/burner`. GitHub makes these for public
-  repositories only, so this hasn't been tried on a real release yet: the first one will be.
-- **macOS**: the binaries aren't signed with an Apple Developer ID or notarized by Apple. macOS refuses to run a
+- **Who made it**: each release carries a signed statement of the workflow, commit and tag that built each file
+  `checksums.txt` names, the install script included (GitHub's artifact attestation). The install script checks
+  it when `gh` is installed and signed in, stops if it doesn't check out, and says when it couldn't ask. It proves
+  the file was built by a workflow of `burner-ci/burner` from a `v*` tag; who can push such a tag is held to the
+  repository's administrators by a ruleset.
+
+To check a download yourself (here the Linux x86 archive of 0.1.0):
+
+```sh
+v=v0.1.0 f=burner_linux_amd64.tar.gz
+curl -fsSLO "https://github.com/burner-ci/burner/releases/download/$v/$f"
+curl -fsSLO "https://github.com/burner-ci/burner/releases/download/$v/checksums.txt"
+grep " $f\$" checksums.txt | sha256sum -c -     # shasum -a 256 -c - on a Mac
+gh attestation verify "$f" --repo burner-ci/burner \
+  --signer-workflow burner-ci/burner/.github/workflows/release.yml
+```
+
+- **macOS**: 0.1.0 ships unsigned by Apple: the binaries aren't signed with an Apple Developer ID or notarized. macOS refuses to run a
   file marked as downloaded (`com.apple.quarantine`) that Apple hasn't notarized; run from a script, the first run
   of such a file waited before burner started, until it was killed (seen on macOS 26.6). Homebrew marks what a cask
   installs, so burner's cask takes the mark off burner's binary once Homebrew has checked its SHA-256. The script
   downloads with `curl`, which marks nothing. Either way Apple's own check of the binary doesn't run.
 - **The network rule's image** is built by the project from Alpine, pinned by digest, and a release of burner
-  pulls it by its digest: Docker checks what it gets. A build of burner from source before the first release
-  builds the same recipe on your machine instead (`burner-holder:…`, as `burner down` shows).
+  pulls it by its digest: Docker checks what it gets. Its provenance:
+  `gh attestation verify oci://ghcr.io/burner-ci/burner-holder@sha256:… --repo burner-ci/burner
+  --signer-workflow burner-ci/burner/.github/workflows/holder.yml --source-ref refs/heads/main`. A build of burner
+  from source before the image is published builds the same recipe on your machine instead (`burner-holder:…`, as
+  `burner down` shows).
 - **GitHub's runner**: the container image is pulled by digest; the archive copied into VMs is checked against the
   SHA-256 GitHub publishes with the release, outside the VM and again inside.
 - burner never updates itself: a new version is installed only by you.

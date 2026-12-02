@@ -421,9 +421,12 @@ VMPal gives a VM the internet through this Mac, with no setting that refuses the
 From inside its VM, a job of %s reaches:
   - the internet;
   - this Mac's own services that listen on more than localhost (a dev server on all addresses, file or screen sharing);
-  - your local network: the router, and the other machines on it.
-It doesn't reach this Mac's services that listen on localhost only, nor the other VMs (VMPal keeps them apart), and
-nothing of the Mac's is shared with its VM (no folders, no clipboard, no forwarded ports).
+  - every network this Mac is on: your local network (the router, the other machines on it), and a VPN or Tailscale's
+    network the Mac is connected to, with the machines on it.
+It doesn't reach this Mac's services that listen on localhost only, nor the other VMs (VMPal keeps them apart).
+burner takes your shared folders, the clipboard and forwarded ports out of the clone; VMPal's own shares stay in it
+(its folder for copying files into a VM, and on Linux its Rosetta files): they hold nothing of yours, but a job can
+leave files in VMPal's folder for its VM on this Mac.
 Whoever can push to %s, or have a pull request run there, can run such a job.
 `, strings.Join(envs, " or "), repo, repo)
 }

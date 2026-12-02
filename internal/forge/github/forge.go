@@ -42,7 +42,10 @@ type Forge struct {
 	// QueueCheck is how often a Watch asks whether its scale set still exists:
 	// GitHub goes on answering the long poll of a deleted one, with nothing.
 	QueueCheck time.Duration
-	Logger     *slog.Logger
+	// QueueAsk bounds that question, GitHub's retries included: 15 seconds
+	// when zero. A scale set that can't be asked about isn't gone.
+	QueueAsk time.Duration
+	Logger   *slog.Logger
 }
 
 // NewForge is the Forge for github.com, with a token from gh.
@@ -412,7 +415,7 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 		if err != nil {
 			kind := forge.EventDisconnected
 			switch {
-			case errors.Is(err, scaleset.NotFoundError) && queueGone(ctx, sc, q):
+			case errors.Is(err, scaleset.NotFoundError) && queueGone(ctx, sc, q, f.QueueAsk):
 				// A 404 can be the repo's registration token too (the
 				// credential no longer sees it): gone only when GitHub says
 				// the scale set is.
@@ -436,7 +439,7 @@ func (f *Forge) Watch(ctx context.Context, r forge.Repo, q forge.Queue, owner st
 			if every == 0 {
 				every = 5 * time.Minute
 			}
-			err := l.Run(ctx, &scaler{sess: sess, l: l, capacity: capacity, send: send, sc: sc, q: q, every: every, last: time.Now()})
+			err := l.Run(ctx, &scaler{sess: sess, l: l, capacity: capacity, send: send, sc: sc, q: q, every: every, ask: f.QueueAsk, last: time.Now()})
 			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			sess.Close(closeCtx) // the session goes now, not in a minute
 			cancel()
@@ -485,6 +488,7 @@ type scaler struct {
 	sc       *scaleset.Client
 	q        forge.Queue
 	every    time.Duration
+	ask      time.Duration
 	last     time.Time // the last time the scale set was seen to exist
 }
 
@@ -495,8 +499,11 @@ var errQueueGone = errors.New("the scale set is gone")
 // (a deleted one answers 200 with an empty body; a renamed one answers
 // itself). Any failure to ask is "not known to be gone". Each question is
 // bounded: a check doesn't hold the message's events for long.
-func queueGone(ctx context.Context, sc *scaleset.Client, q forge.Queue) bool {
-	ask, cancel := context.WithTimeout(ctx, 15*time.Second)
+func queueGone(ctx context.Context, sc *scaleset.Client, q forge.Queue, bound time.Duration) bool {
+	if bound == 0 {
+		bound = 15 * time.Second
+	}
+	ask, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	ss, err := sc.GetRunnerScaleSet(ask, 1, q.Name)
 	if err != nil {
@@ -526,7 +533,7 @@ var errStopped = errors.New("stopped")
 func (s *scaler) Scale(ctx context.Context, m *scaleset.RunnerScaleSetMessage) error {
 	if time.Since(s.last) >= s.every {
 		s.last = time.Now() // a failed check is tried again at the next turn, not at every message
-		if queueGone(ctx, s.sc, s.q) {
+		if queueGone(ctx, s.sc, s.q, s.ask) {
 			return errQueueGone
 		}
 	}

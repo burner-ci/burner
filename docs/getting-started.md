@@ -17,7 +17,8 @@ A few words first:
 ## What you need
 
 - A Mac with Apple silicon, or a Linux machine.
-- Docker, running: Docker Desktop on a Mac, Docker Engine on Linux (your user in the `docker` group).
+- Docker, running: Docker Desktop on a Mac, Docker Engine on Linux (your user in the `docker` group; rootless
+  Docker isn't supported yet).
 - A private repository on GitHub that you administer.
 - A way for burner to talk to GitHub: either [gh](https://cli.github.com) signed in (`gh auth login`), or a
   fine-grained token ([Security](security.md#the-token)).
@@ -31,7 +32,8 @@ brew install --cask burner-ci/tap/burner                                        
 curl -fsSL https://github.com/burner-ci/burner/releases/latest/download/install.sh | sh   # Linux
 ```
 
-- The cask puts `burner` in Homebrew's `bin` folder; `brew upgrade` updates it.
+- On a Mac, the cask puts `burner` in Homebrew's `bin` folder; `brew upgrade` updates it. On Linux, install with the
+  script: Homebrew on Linux installs casks too, but burner's cask hasn't been tried there.
 - The script downloads the release's archive for your system, checks it against the release's `checksums.txt`
   before installing anything, and puts `burner` in `~/.local/bin`, as you, without root. `BURNER_VERSION=v0.1.0`
   takes a given release, `BURNER_BIN_DIR` another folder. It works on a Mac too.

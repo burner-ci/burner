@@ -13,7 +13,7 @@ permissions: {}
 jobs:
   image:
     runs-on: ubuntu-latest
-    environment: release
+    environment: holder # main only
     permissions:
       contents: read
       packages: write     # the image, on ghcr.io

@@ -54,6 +54,19 @@ jobs:
           BURNER_TEST_HOST_ADDR: 192.88.98.77
         run: go test -tags docker -count=1 -v ./internal/env/docker
 
+  # Known vulnerabilities in the code burner calls, from Go's database: on
+  # Linux, the tool pinned to a version.
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
   # The release's build, as a snapshot that publishes nothing, and the install
   # script run against it: on Linux only (macOS minutes cost ten times more),
   # on GitHub's x86 runner, the architecture the Mac can't run.
@@ -71,15 +84,21 @@ jobs:
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: "~> v2"
+          version: v2.20.3
           args: release --snapshot --clean
-        env:
-          HOMEBREW_TAP_TOKEN: unused # a snapshot writes the cask to dist/ only
       - name: install from the snapshot
         run: |
           BURNER_DOWNLOAD="file://$PWD/dist" BURNER_BIN_DIR="$RUNNER_TEMP/bin" sh install.sh
           "$RUNNER_TEMP/bin/burner" version | tee version.txt
           grep -Eq '^burner [0-9.]+-snapshot \(commit [0-9a-f]{7,}, built ' version.txt
+      - name: the install script is in the checksums, and a cut-off download runs nothing
+        run: |
+          grep -q ' install.sh$' dist/checksums.txt
+          for n in 300 1500 3000 4500; do
+            head -c "$n" install.sh > cut.sh
+            BURNER_DOWNLOAD="file://$PWD/dist" BURNER_BIN_DIR="$RUNNER_TEMP/cut$n" sh cut.sh || true
+            test ! -e "$RUNNER_TEMP/cut$n"
+          done
       - name: a tampered archive is refused, and nothing installed
         run: |
           cp -R dist "$RUNNER_TEMP/bad"

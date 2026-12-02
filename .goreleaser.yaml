@@ -29,6 +29,9 @@ archives:
 checksum:
   name_template: checksums.txt
   algorithm: sha256
+  # The install script is checksummed, so the release's provenance covers it.
+  extra_files:
+    - glob: ./install.sh
 
 snapshot:
   version_template: "{{ incpatch .Version }}-snapshot"
@@ -41,6 +44,10 @@ release:
     owner: burner-ci
     name: burner
   prerelease: auto
+  # Published by the workflow once it is attested.
+  draft: true
+  # A run again after a failure replaces its draft, not adds one.
+  replace_existing_draft: true
   # The install script, so its URL is the release's own: an install script
   # changed on main reaches no one until a release carries it.
   extra_files:
@@ -48,23 +55,18 @@ release:
 
 homebrew_casks:
   - name: burner
+    # The cask is written to dist/ only: the release workflow pushes it to
+    # the tap once the release is attested and public, and not for a
+    # pre-release.
     repository:
       owner: burner-ci
       name: homebrew-tap
-      # A fine-grained token that can write to that one repository only: the
-      # workflow's own token can't reach another repository.
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Casks
     homepage: https://github.com/burner-ci/burner
     description: Self-hosted GitHub Actions runners that are used once
     license: MIT
     binaries: [burner]
-    commit_author:
-      name: burner-ci release
-      email: noreply@github.com
-    commit_msg_template: "burner {{ .Tag }}"
-    # A pre-release (v0.2.0-rc.1) doesn't change the cask.
-    skip_upload: auto
+    skip_upload: true
     # The binaries aren't signed by Apple's notary service: Homebrew marks a
     # cask's files as downloaded (com.apple.quarantine), and macOS then
     # refuses to run burner, or holds it before it starts when no one is at

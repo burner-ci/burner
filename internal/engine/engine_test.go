@@ -405,13 +405,13 @@ func TestCancelledBeforeTheRunner(t *testing.T) {
 	j := r.f.AddJob(repo, "burner-linux")
 	r.until("the runner waits", func() bool { return strings.Contains(r.log.String(), "waits for a job") })
 	r.f.Cancel(j.ID)
-	r.until("nothing is left", func() bool {
+	// The give-up's line is logged once it is done: the instance, destroyed
+	// by it, may end first, and the ledger empty before the line.
+	r.until("nothing is left, and the runner given up", func() bool {
 		live, _, _ := r.env.counts()
-		return live == 0 && r.ledgerEmpty() && r.noRunners()
+		return live == 0 && r.ledgerEmpty() && r.noRunners() &&
+			strings.Contains(r.log.String(), "its scale set has no job for it")
 	})
-	if !strings.Contains(r.log.String(), "its scale set has no job for it") {
-		t.Fatalf("log:\n%s", r.log.String())
-	}
 	time.Sleep(300 * time.Millisecond)
 	if _, made, _ := r.env.counts(); made != 1 {
 		t.Fatalf("%d instances made for one cancelled job", made)

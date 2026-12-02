@@ -36,6 +36,14 @@ type runnerState struct {
 	BehindSince time.Time `json:"behind_since,omitzero"`
 	CheckErr    string    `json:"check_error,omitempty"`
 	NextCheck   time.Time `json:"-"`
+	// ImageWas is the image used before GitHub gave the same version
+	// another digest, and ImageChanged when burner saw it: a release's image
+	// isn't expected to change, so it is said.
+	ImageWas     string    `json:"image_was,omitempty"`
+	ImageChanged time.Time `json:"image_changed,omitzero"`
+	// ImageVersion is the release Image is of: the image can be a newer
+	// release's than Version while a VM's file of that release can't be had.
+	ImageVersion string `json:"image_version,omitempty"`
 	// Tarballs are the runner's files for VMs, by platform (osx-arm64,
 	// linux-arm64): downloaded once to this machine, checked against
 	// GitHub's SHA-256, and copied into each clone (section 7).
@@ -92,7 +100,7 @@ func (w *runnerWatch) status() api.Runner {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return api.Runner{Version: w.st.Version, Image: w.st.Image, Latest: w.st.Latest, Checked: w.st.Checked,
-		CheckErr: w.st.CheckErr, NextCheck: w.st.NextCheck}
+		CheckErr: w.st.CheckErr, NextCheck: w.st.NextCheck, ImageWas: w.st.ImageWas, ImageChanged: w.st.ImageChanged}
 }
 
 // check asks for the newest release and its image, pulls it, and makes it the
@@ -142,7 +150,19 @@ func (w *runnerWatch) check(ctx context.Context) (string, error) {
 			errs = append(errs, fmt.Sprintf("the runner image %s can't be had: %v", rel.Version, perr))
 		} else {
 			w.mu.Lock()
-			w.st.Image = img
+			if w.st.ImageVersion == "" {
+				w.st.ImageVersion = imageRelease(cur) // a state written before it was kept
+			}
+			switch {
+			case cur != "" && w.st.ImageVersion == rel.Version:
+				// The same release under another digest: taken, as GitHub
+				// publishes it, and said.
+				w.st.ImageWas, w.st.ImageChanged = cur, w.now()
+				w.log("the runner image of release %s changed: now %s (was %s)", rel.Version, img, cur)
+			default:
+				w.st.ImageWas, w.st.ImageChanged = "", time.Time{} // another release's image: a note of an earlier one goes
+			}
+			w.st.Image, w.st.ImageVersion = img, rel.Version
 			w.mu.Unlock()
 		}
 	}
@@ -314,4 +334,17 @@ func FetchTarballs(ctx context.Context, rel runner.Release, stateDir string, kin
 		}
 	}
 	return out
+}
+
+// imageRelease is the release an image reference names
+// (ghcr.io/actions/actions-runner:2.338.2@sha256:…), or "".
+func imageRelease(ref string) string {
+	name, _, ok := strings.Cut(ref, "@")
+	if !ok {
+		return ""
+	}
+	if i := strings.LastIndex(name, ":"); i >= 0 && !strings.Contains(name[i:], "/") {
+		return name[i+1:]
+	}
+	return ""
 }
