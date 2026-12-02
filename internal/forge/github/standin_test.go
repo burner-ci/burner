@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,9 +35,9 @@ type standIn struct {
 	nextID         int
 	capacities     []int // every X-ScaleSetMaxCapacity, in order
 	acked          []int
-	sessions       int   // sessions opened
-	closed         int   // sessions closed
-	closedIDs      []int // the number of each session closed, in order (the first opened is 1)
+	sessions       int      // sessions opened
+	closed         int      // sessions closed
+	openedBy       []string // the owner named by each session opened, in order
 	ignoreNoUpdate bool
 	hangAck        chan struct{} // set: every ack waits for it
 	ackWaits       int
@@ -226,6 +227,11 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.sessions++
+			var open struct {
+				OwnerName string `json:"ownerName"`
+			}
+			json.Unmarshal(body, &open)
+			s.openedBy = append(s.openedBy, open.OwnerName)
 			ss.session = fmt.Sprintf("00000000-0000-0000-0000-%012d", s.sessions)
 			json.NewEncoder(w).Encode(map[string]any{"sessionId": ss.session, "ownerName": "x",
 				"messageQueueUrl": s.act.URL + "/queue/" + parts[3], "messageQueueAccessToken": "mq-token",
@@ -234,8 +240,6 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 			if len(parts) == 6 && parts[5] == ss.session {
 				ss.session = ""
 				s.closed++
-				n, _ := strconv.Atoi(parts[5][len(parts[5])-12:])
-				s.closedIDs = append(s.closedIDs, n)
 			}
 			w.WriteHeader(204)
 		}
@@ -337,9 +341,13 @@ func (s *standIn) snapshot() (caps []int, acked []int, sessions, closed int) {
 }
 
 func startWatch(t *testing.T, f *Forge, q forge.Queue, capacity func() int, ev chan forge.Event) (context.CancelFunc, <-chan error) {
+	return startWatchAs(t, f, q, "burner-test", capacity, ev)
+}
+
+func startWatchAs(t *testing.T, f *Forge, q forge.Queue, owner string, capacity func() int, ev chan forge.Event) (context.CancelFunc, <-chan error) {
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- f.Watch(ctx, demo, q, "burner-test", capacity, ev); close(done) }()
+	go func() { done <- f.Watch(ctx, demo, q, owner, capacity, ev); close(done) }()
 	t.Cleanup(func() { stop(); <-done })
 	return stop, done
 }
@@ -457,28 +465,30 @@ func TestWatchSessions(t *testing.T) {
 	f := s.forge()
 	q, _ := f.Queue(context.Background(), demo, "burner-linux-m", []string{"burner-linux"})
 	evA := make(chan forge.Event, 100)
-	stopA, doneA := startWatch(t, f, q, func() int { return 1 }, evA)
+	stopA, doneA := startWatchAs(t, f, q, "watcher-a", func() int { return 1 }, evA)
 	nextKind(t, evA, forge.EventStats)
 	evB := make(chan forge.Event, 100)
-	startWatch(t, f, q, func() int { return 1 }, evB)
+	startWatchAs(t, f, q, "watcher-b", func() int { return 1 }, evB)
 	nextKind(t, evB, forge.EventSessionHeld)
 	stopA()
 	<-doneA
 	// A's session was closed when A stopped. B, retrying every millisecond
-	// here, may already have opened its own: that is right, not a second
-	// session of A's (found on main's CI, 2026-12-02, and made to happen
-	// every time by holding the stand-in's answer to A's close).
+	// here, may already have opened its own: that is right (found on main's
+	// CI, 2026-12-02, and made to happen every time by holding the
+	// stand-in's answer to A's close).
 	if _, _, opened, closed := s.snapshot(); closed != 1 || opened < 1 || opened > 2 {
 		t.Fatalf("opened %d, closed %d", opened, closed)
 	}
-	s.mu.Lock()
-	aClosed := s.closedIDs
-	s.mu.Unlock()
-	if len(aClosed) != 1 || aClosed[0] != 1 {
-		t.Fatalf("the session closed isn't A's: %v", aClosed)
-	}
 	if e := nextKind(t, evB, forge.EventStats); !e.Fresh {
 		t.Fatal("not fresh")
+	}
+	// In all: A's session and B's, in that order, and A's closed. A session
+	// A opened again while stopping would be a third, or the second's owner.
+	s.mu.Lock()
+	by := slices.Clone(s.openedBy)
+	s.mu.Unlock()
+	if _, _, opened, closed := s.snapshot(); opened != 2 || closed != 1 || !slices.Equal(by, []string{"watcher-a", "watcher-b"}) {
+		t.Fatalf("opened %d (by %v), closed %d", opened, by, closed)
 	}
 }
 
