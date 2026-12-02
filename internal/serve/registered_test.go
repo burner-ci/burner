@@ -189,3 +189,44 @@ func TestForgetUnderARunningBurner(t *testing.T) {
 		t.Fatal("asked GitHub under a running burner:", f.asked)
 	}
 }
+
+// Two entries are the same scale set by the repository's ID when both have
+// one, whatever its name; else by its name, in any case.
+func TestSameRegistration(t *testing.T) {
+	a := Registration{Repo: "octo/demo", RepoID: 1, Queue: "q"}
+	for _, c := range []struct {
+		b    Registration
+		same bool
+	}{
+		{Registration{Repo: "octo/renamed", RepoID: 1, Queue: "q"}, true},
+		{Registration{Repo: "octo/demo", RepoID: 2, Queue: "q"}, false},
+		{Registration{Repo: "Octo/Demo", Queue: "q"}, true},
+		{Registration{Repo: "octo/demo", RepoID: 1, Queue: "r"}, false},
+	} {
+		if a.same(c.b) != c.same {
+			t.Errorf("%+v: %v", c.b, !c.same)
+		}
+	}
+}
+
+// An unreadable list doesn't stop burner starting: it is begun again.
+func TestUnreadableListBegunAgain(t *testing.T) {
+	state := t.TempDir()
+	os.WriteFile(filepath.Join(state, registeredFile), []byte("{not json"), 0o600)
+	var log strings.Builder
+	cur := []Registration{{Repo: "octo/demo", RepoID: 1, Queue: "q"}}
+	if err := settleRegistered(context.Background(), &fakeRemover{}, state, cur, printer{&log}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadRegistered(state); err != nil || len(got) != 1 || !strings.Contains(log.String(), "begun again") {
+		t.Fatal(got, err, log.String())
+	}
+}
+
+func TestWordsNotConfirmed(t *testing.T) {
+	u := Unregistered{Registration: Registration{Repo: "octo/demo", Queue: "q"}, Found: true,
+		Err: fmt.Errorf("%w: GitHub still lists it (as scale set 7)", github.ErrNotConfirmed)}
+	if w := u.Words(); w != "Deleted on GitHub, not confirmed: the scale set q of octo/demo: GitHub still lists it (as scale set 7). burner down asks again." {
+		t.Fatal(w)
+	}
+}

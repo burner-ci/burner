@@ -41,6 +41,8 @@ type standIn struct {
 	ackWaits       int
 	lookupFails    bool          // a lookup by name answers 500
 	keepDeleted    bool          // a scale set deleted answers 204 and stays listed
+	onDelete       func()        // called, under mu, when a scale set is deleted
+	lookupDown     bool          // every lookup by name answers 500
 	repoHidden     bool          // the credential no longer sees the repo: its registration token is 404
 	hangLookup     chan struct{} // set: a lookup of a scale set by name waits for it
 	assignedPoll   int           // the index in capacities of the poll that told a job assigned, plus one
@@ -149,6 +151,8 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 	const base = "_apis/runtime/runnerscalesets"
 	path := strings.Join(parts, "/")
 	switch {
+	case path == base && r.Method == http.MethodGet && s.lookupDown:
+		w.WriteHeader(500)
 	case path == base && r.Method == http.MethodGet:
 		if h := s.hangLookup; h != nil && len(s.sets) > 0 {
 			s.mu.Unlock()
@@ -201,6 +205,9 @@ func (s *standIn) actions(w http.ResponseWriter, r *http.Request) {
 		case r.Method == http.MethodDelete:
 			if !s.keepDeleted {
 				delete(s.sets, id)
+			}
+			if s.onDelete != nil {
+				s.onDelete()
 			}
 			w.WriteHeader(204)
 		}
@@ -775,14 +782,27 @@ func TestRemoveQueueConfirmsGone(t *testing.T) {
 	if found, err := f.RemoveQueue(ctx, demo, "burner-linux-m"); found || err != nil {
 		t.Fatal("gone already:", found, err)
 	}
-	defer func(n int, w time.Duration) { confirmTries, confirmWait = n, w }(confirmTries, confirmWait)
-	confirmTries, confirmWait = 3, time.Millisecond
+	defer func(n int, w, a time.Duration) { confirmTries, confirmWait, confirmAsk = n, w, a }(confirmTries, confirmWait, confirmAsk)
+	confirmTries, confirmWait, confirmAsk = 3, time.Millisecond, 50*time.Millisecond
 	f.Queue(ctx, demo, "burner-linux-k", []string{"burner-linux"})
 	s.mu.Lock()
 	s.keepDeleted = true
 	s.mu.Unlock()
 	found, err := f.RemoveQueue(ctx, demo, "burner-linux-k")
 	if !found || !errors.Is(err, ErrNotConfirmed) || !strings.Contains(err.Error(), "still lists it") {
+		t.Fatal(found, err)
+	}
+	// Deleted, and GitHub can't be asked after: not confirmed either.
+	s.mu.Lock()
+	s.keepDeleted = false
+	s.mu.Unlock()
+	f.Queue(ctx, demo, "burner-linux-j", []string{"burner-linux"})
+	n := 0
+	s.mu.Lock()
+	s.onDelete = func() { n++; s.lookupDown = true }
+	s.mu.Unlock()
+	found, err = f.RemoveQueue(ctx, demo, "burner-linux-j")
+	if !found || n != 1 || !errors.Is(err, ErrNotConfirmed) || !strings.Contains(err.Error(), "couldn't be asked") {
 		t.Fatal(found, err)
 	}
 }

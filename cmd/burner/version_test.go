@@ -12,7 +12,7 @@ func TestDescribe(t *testing.T) {
 		{"0.1.0", "abc1234", "", "0.1.0 (commit abc1234)"},
 		{"dev", "", "", "dev"},
 	} {
-		if got := describe(c.v, c.c, c.d); got != c.want {
+		if got := describe(c.v, c.c, c.d, "built"); got != c.want {
 			t.Errorf("%q, want %q", got, c.want)
 		}
 	}

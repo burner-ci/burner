@@ -529,7 +529,11 @@ func remove(ctx context.Context, args []string, d Deps) error {
 // scale set deleted under it again, until it starts again without it.
 func unregister(ctx context.Context, d Deps, removed config.Repo) {
 	if d.Service.Client != nil {
-		if s, err := d.Service.Client.Status(ctx); err == nil {
+		if s, err := d.Service.Client.Status(ctx); err == nil && s.Service == "" {
+			fmt.Fprintf(d.Stdout, "The burner running here in the foreground (process %d) serves it until it stops: Ctrl-C "+
+				"stops it; burner run again then removes its scale set from GitHub, or burner down does.\n", s.PID)
+			return
+		} else if err == nil {
 			fmt.Fprintf(d.Stdout, "The burner running here (process %d) serves it until it starts again: burner up restarts "+
 				"it without it (a job under way finishes first) and removes its scale set from GitHub. If it was the last "+
 				"repository served, burner down does.\n", s.PID)

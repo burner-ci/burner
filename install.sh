@@ -15,7 +15,7 @@ say() { printf 'burner install: %s\n' "$*" >&2; }
 die() { say "$*"; exit 1; }
 
 if [ "$(id -u)" = 0 ] && [ -z "${BURNER_BIN_DIR:-}" ]; then
-	die "run it as the user burner will serve as, not as root: burner runs as a user service"
+	die "run it as the user burner will serve as, not as root: burner runs as a user service (BURNER_BIN_DIR set allows root, for a folder of your choosing)"
 fi
 
 case "$(uname -s)" in
@@ -23,10 +23,15 @@ Linux) os=linux ;;
 Darwin) os=darwin ;;
 *) die "burner runs on macOS and Linux, not on $(uname -s)" ;;
 esac
-case "$(uname -m)" in
+m=$(uname -m)
+# A shell under Rosetta on Apple silicon says x86_64: the Mac's own is asked.
+if [ "$os" = darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+	m=arm64
+fi
+case "$m" in
 x86_64 | amd64) arch=amd64 ;;
 arm64 | aarch64) arch=arm64 ;;
-*) die "burner is built for arm64 and amd64, not for $(uname -m)" ;;
+*) die "burner is built for arm64 and amd64, not for $m" ;;
 esac
 
 if [ -n "${BURNER_DOWNLOAD:-}" ]; then

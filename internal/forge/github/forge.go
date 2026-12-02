@@ -203,7 +203,7 @@ var ErrNotConfirmed = errors.New("deleted, and not confirmed gone")
 // confirmTries and confirmWait: how long RemoveQueue asks GitHub whether a
 // scale set it deleted is gone. Asked on 2026-12-01, a deleted scale set was
 // gone by its name at once (0.2s), and stayed gone.
-var confirmTries, confirmWait = 5, time.Second
+var confirmTries, confirmWait, confirmAsk = 5, time.Second, 15 * time.Second
 
 // RemoveQueue deletes the repository's scale set of that name, if there is
 // one, and the runners still registered on it (burner down, burner remove),
@@ -235,7 +235,11 @@ func (f *Forge) RemoveQueue(ctx context.Context, r forge.Repo, name string) (fou
 			case <-time.After(confirmWait):
 			}
 		}
-		again, err := sc.GetRunnerScaleSet(ctx, 1, name)
+		// Each ask is bounded: the client's own retries would otherwise
+		// hold burner down for minutes on a GitHub that doesn't answer.
+		ask, cancel := context.WithTimeout(ctx, confirmAsk)
+		again, err := sc.GetRunnerScaleSet(ask, 1, name)
+		cancel()
 		switch {
 		case err != nil:
 			last = fmt.Errorf("GitHub couldn't be asked whether it is gone: %v", err)

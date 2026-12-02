@@ -35,11 +35,20 @@ jobs:
             echo "HolderRef is empty: publish the holder image first (holder.yml) and name its digest"; exit 1; }
       - run: go vet ./...
       - run: go test -count=1 ./...
+      # The release's notes are the version's section of CHANGELOG.md (a
+      # pre-release, v0.1.0-rc.1, takes 0.1.0's).
+      - name: the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v="${TAG#v}"; v="${v%%-*}"
+          awk -v v="$v" '/^## /{p = (index($0, "## " v " ") == 1 || $0 == "## " v)} p' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no section for $v"; exit 1; }
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean
+          args: release --clean --release-notes ${{ runner.temp }}/notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

@@ -43,8 +43,14 @@ var (
 // buildWords is the version, the commit and the build date, as burner
 // version prints them.
 func buildWords() string {
-	c, d := commit, date
+	v, c, d, when := version, commit, date, "built"
 	if bi, ok := debug.ReadBuildInfo(); ok && c == "" {
+		// A go build or go install: Go's own record. Its time is the
+		// commit's, not the build's.
+		when = "committed"
+		if v == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			v = bi.Main.Version
+		}
 		dirty := false
 		for _, s := range bi.Settings {
 			switch s.Key {
@@ -63,10 +69,10 @@ func buildWords() string {
 			c += ", with changes not committed"
 		}
 	}
-	return describe(version, c, d)
+	return describe(v, c, d, when)
 }
 
-func describe(version, commit, date string) string {
+func describe(version, commit, date, when string) string {
 	switch {
 	case commit == "":
 		return version
@@ -76,7 +82,7 @@ func describe(version, commit, date string) string {
 	if t, err := time.Parse(time.RFC3339, date); err == nil {
 		date = t.UTC().Format("2006-01-02 15:04 UTC")
 	}
-	return fmt.Sprintf("%s (commit %s, built %s)", version, commit, date)
+	return fmt.Sprintf("%s (commit %s, %s %s)", version, commit, when, date)
 }
 
 func main() {
@@ -233,9 +239,7 @@ func host(configDir, stateDir string) cli.Host {
 			results, err := serve.Forget(ctx, github.NewForge(), configDir, stateDir, only, runtime.GOOS, runtime.GOARCH)
 			var lines []string
 			for _, u := range results {
-				if u.Found || !u.Gone() {
-					lines = append(lines, u.Words())
-				}
+				lines = append(lines, u.Words())
 			}
 			return lines, err
 		},

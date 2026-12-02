@@ -79,7 +79,7 @@ jobs:
         run: |
           BURNER_DOWNLOAD="file://$PWD/dist" BURNER_BIN_DIR="$RUNNER_TEMP/bin" sh install.sh
           "$RUNNER_TEMP/bin/burner" version | tee version.txt
-          grep -Eq '^burner [0-9.]+-snapshot \(commit [0-9a-f]{7}, built ' version.txt
+          grep -Eq '^burner [0-9.]+-snapshot \(commit [0-9a-f]{7,}, built ' version.txt
       - name: a tampered archive is refused, and nothing installed
         run: |
           cp -R dist "$RUNNER_TEMP/bad"

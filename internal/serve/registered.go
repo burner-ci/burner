@@ -139,7 +139,8 @@ func (u Unregistered) Words() string {
 	case u.Err == nil:
 		return fmt.Sprintf("Not on GitHub: %s (removed before, or never made).", u.Registration)
 	case errors.Is(u.Err, github.ErrNotConfirmed):
-		return fmt.Sprintf("Deleted on GitHub, not confirmed: %s: %v. burner down asks again.", u.Registration, u.Err)
+		why := strings.TrimPrefix(u.Err.Error(), github.ErrNotConfirmed.Error()+": ")
+		return fmt.Sprintf("Deleted on GitHub, not confirmed: %s: %s. burner down asks again.", u.Registration, why)
 	default:
 		return fmt.Sprintf("Not removed from GitHub: %s: %v. burner down tries again; it takes no job meanwhile.", u.Registration, u.Err)
 	}
@@ -198,9 +199,10 @@ func Forget(ctx context.Context, f QueueRemover, configDir, stateDir string, onl
 	} else if served, err = config.LoadServed(fsys.OS{}, configDir); err != nil {
 		return nil, err
 	}
-	listed, err := LoadRegistered(stateDir)
-	if err != nil {
-		return nil, err
+	listed, lerr := LoadRegistered(stateDir)
+	if lerr != nil {
+		lerr = fmt.Errorf("%v: begun again; a scale set only it named may stay on GitHub, idle", lerr)
+		listed = nil
 	}
 	regs := listed
 	if only != nil {
@@ -222,12 +224,12 @@ func Forget(ctx context.Context, f QueueRemover, configDir, stateDir string, onl
 	// What wasn't confirmed gone is listed, those found from the config too:
 	// the config may no longer name them when burner down asks again.
 	keep := Without(Merge(listed, regs), gone)
-	if len(listed) > 0 || len(keep) > 0 {
+	if len(listed) > 0 || len(keep) > 0 || lerr != nil {
 		if err := SaveRegistered(stateDir, keep); err != nil {
-			return results, err
+			return results, errors.Join(lerr, err)
 		}
 	}
-	return results, nil
+	return results, lerr
 }
 
 // settleRegistered removes the listed scale sets that cur doesn't name, and
@@ -235,7 +237,10 @@ func Forget(ctx context.Context, f QueueRemover, configDir, stateDir string, onl
 func settleRegistered(ctx context.Context, f QueueRemover, stateDir string, cur []Registration, log interface{ Printf(string, ...any) }) error {
 	prev, err := LoadRegistered(stateDir)
 	if err != nil {
-		return err
+		// Not a reason not to start: the list is begun again, and what it
+		// named may stay on GitHub, idle.
+		log.Printf("%v: begun again; a scale set it named may stay on GitHub, idle", err)
+		prev = nil
 	}
 	keep := cur
 	for _, u := range Unregister(ctx, f, Without(prev, cur)) {

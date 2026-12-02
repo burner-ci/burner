@@ -111,8 +111,9 @@ Each release has an archive per system, and `checksums.txt` with their SHA-256.
   of such a file waited before burner started, until it was killed (seen on macOS 26.6). Homebrew marks what a cask
   installs, so burner's cask takes the mark off burner's binary once Homebrew has checked its SHA-256. The script
   downloads with `curl`, which marks nothing. Either way Apple's own check of the binary doesn't run.
-- **The network rule's image** is built by the project from Alpine, pinned by digest, and burner pulls it by its
-  digest: Docker checks what it gets.
+- **The network rule's image** is built by the project from Alpine, pinned by digest, and a release of burner
+  pulls it by its digest: Docker checks what it gets. A build of burner from source before the first release
+  builds the same recipe on your machine instead (`burner-holder:…`, as `burner down` shows).
 - **GitHub's runner**: the container image is pulled by digest; the archive copied into VMs is checked against the
   SHA-256 GitHub publishes with the release, outside the VM and again inside.
 - burner never updates itself: a new version is installed only by you.
