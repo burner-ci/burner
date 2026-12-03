@@ -49,6 +49,21 @@ jobs:
           sudo ip link add burnertest0 type dummy
           sudo ip addr add 192.88.98.77/32 dev burnertest0
           sudo ip link set burnertest0 up
+      # NOT READY: some of GitHub's Linux runners fail TestNetworkRule with
+      # names that don't resolve. The cause isn't established, and this step
+      # hasn't yet run on such a runner (pull request 19).
+      - if: matrix.os == 'ubuntu-latest'
+        name: the runner's resolver, as on most of GitHub's runners
+        run: |
+          grep -v '^#' /etc/resolv.conf | grep . || true
+          if grep -q repoint-resolv-conf /etc/resolv.conf; then
+            echo "an egress-proxy runner: Docker told to use systemd-resolved's stub"
+            sudo mkdir -p /etc/docker
+            [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json >/dev/null
+            jq '.dns = ["127.0.0.53"]' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+            sudo systemctl restart docker
+          fi
       - if: matrix.os == 'ubuntu-latest'
         env:
           BURNER_TEST_HOST_ADDR: 192.88.98.77
