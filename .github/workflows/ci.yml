@@ -49,6 +49,23 @@ jobs:
           sudo ip link add burnertest0 type dummy
           sudo ip addr add 192.88.98.77/32 dev burnertest0
           sudo ip link set burnertest0 up
+      # Some of GitHub's Linux runners resolve names through an egress proxy:
+      # their /etc/resolv.conf, written by repoint-resolv-conf, lists it, then
+      # Azure's 168.63.129.16. On them Docker sends a job's DNS from inside
+      # the job's network to an address burner's rule refuses on purpose, and
+      # no name resolves (seen on about one runner in ten, 2026-12-02; not
+      # seen on a Linux machine with Docker 29.1 or 29.10). Such a runner is
+      # put back on systemd-resolved's stub, as the others are, before the
+      # Docker tests.
+      - if: matrix.os == 'ubuntu-latest'
+        name: the runner's resolver, as on most of GitHub's runners
+        run: |
+          grep -v '^#' /etc/resolv.conf | grep . || true
+          if grep -q repoint-resolv-conf /etc/resolv.conf; then
+            echo "an egress-proxy runner: /etc/resolv.conf back to systemd-resolved's stub"
+            sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+            sudo systemctl restart docker
+          fi
       - if: matrix.os == 'ubuntu-latest'
         env:
           BURNER_TEST_HOST_ADDR: 192.88.98.77
@@ -107,3 +124,27 @@ jobs:
             echo "installed from a tampered archive"; exit 1
           fi
           test ! -e "$RUNNER_TEMP/bin2/burner"
+
+  # TEMPORARY (removed before merging): the step above, proven on a proxy runner.
+  dns-proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: the runner's resolver, as on most of GitHub's runners
+        run: |
+          grep -v '^#' /etc/resolv.conf | grep . || true
+          if grep -q repoint-resolv-conf /etc/resolv.conf; then
+            echo "an egress-proxy runner: /etc/resolv.conf back to systemd-resolved's stub"
+            sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+            sudo systemctl restart docker
+          fi
+      - run: go test -tags docker -count=2 -v -run 'TestNetworkRule$' ./internal/env/docker
