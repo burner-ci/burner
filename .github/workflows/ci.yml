@@ -50,20 +50,23 @@ jobs:
           sudo ip addr add 192.88.98.77/32 dev burnertest0
           sudo ip link set burnertest0 up
       # Some of GitHub's Linux runners resolve names through an egress proxy:
-      # their /etc/resolv.conf, written by repoint-resolv-conf, lists it, then
-      # Azure's 168.63.129.16. On them Docker sends a job's DNS from inside
-      # the job's network to an address burner's rule refuses on purpose, and
-      # no name resolves (seen on about one runner in ten, 2026-12-02; not
-      # seen on a Linux machine with Docker 29.1 or 29.10). Such a runner is
-      # put back on systemd-resolved's stub, as the others are, before the
-      # Docker tests.
+      # their /etc/resolv.conf, written and kept by repoint-resolv-conf, lists
+      # it, then Azure's 168.63.129.16. On them Docker sends a job's DNS from
+      # inside the job's network to an address burner's rule refuses on
+      # purpose, and no name resolves (seen 2026-12-02; not seen on a Linux
+      # machine with Docker 29.1 or 29.10). On such a runner Docker is told to
+      # use systemd-resolved's stub, which it reaches through the host, as on
+      # the others, before the Docker tests.
       - if: matrix.os == 'ubuntu-latest'
         name: the runner's resolver, as on most of GitHub's runners
         run: |
           grep -v '^#' /etc/resolv.conf | grep . || true
           if grep -q repoint-resolv-conf /etc/resolv.conf; then
-            echo "an egress-proxy runner: /etc/resolv.conf back to systemd-resolved's stub"
-            sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+            echo "an egress-proxy runner: Docker told to use systemd-resolved's stub"
+            sudo mkdir -p /etc/docker
+            [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json >/dev/null
+            jq '.dns = ["127.0.0.53"]' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
             sudo systemctl restart docker
           fi
       - if: matrix.os == 'ubuntu-latest'
@@ -143,8 +146,18 @@ jobs:
         run: |
           grep -v '^#' /etc/resolv.conf | grep . || true
           if grep -q repoint-resolv-conf /etc/resolv.conf; then
-            echo "an egress-proxy runner: /etc/resolv.conf back to systemd-resolved's stub"
-            sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+            echo "an egress-proxy runner: Docker told to use systemd-resolved's stub"
+            sudo mkdir -p /etc/docker
+            [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json >/dev/null
+            jq '.dns = ["127.0.0.53"]' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
             sudo systemctl restart docker
           fi
-      - run: go test -tags docker -count=2 -v -run 'TestNetworkRule$' ./internal/env/docker
+      - name: the network test, and the resolver before and after it
+        run: |
+          grep nameserver /etc/resolv.conf; docker info --format '{{.ServerVersion}}'
+          code=0
+          go test -tags docker -count=2 -v -run 'TestNetworkRule$' ./internal/env/docker > net.log 2>&1 || code=$?
+          grep -E '^--- |real_test.go:30[0-9]' net.log || true
+          echo "after:"; grep nameserver /etc/resolv.conf
+          exit $code
