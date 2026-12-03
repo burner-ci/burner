@@ -128,33 +128,3 @@ jobs:
             echo "installed from a tampered archive"; exit 1
           fi
           test ! -e "$RUNNER_TEMP/bin2/burner"
-
-  # TEMPORARY (removed before merging): what Docker is configured with on such a runner.
-  dns-why:
-    strategy:
-      fail-fast: false
-      matrix:
-        run: [1, 2, 3]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Docker's DNS configuration, before and after the step
-        run: |
-          echo "== daemon.json before"; sudo cat /etc/docker/daemon.json 2>/dev/null || echo "(none)"
-          echo "== dockerd's command line"; ps -o args= -C dockerd || true
-          echo "== a custom network's container: resolv.conf, and a lookup"
-          docker network create probe >/dev/null
-          docker run --rm --network probe alpine:3.22 sh -c 'cat /etc/resolv.conf | grep -v "^#"; nslookup github.com 2>&1 | tail -3'
-          if grep -q repoint-resolv-conf /etc/resolv.conf; then
-            echo "== an egress-proxy runner: the step"
-            sudo mkdir -p /etc/docker
-            [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json >/dev/null
-            jq '.dns = ["127.0.0.53"]' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
-            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-            sudo systemctl restart docker
-            echo "== daemon.json after"; sudo cat /etc/docker/daemon.json
-            docker run --rm --network probe alpine:3.22 sh -c 'cat /etc/resolv.conf | grep -v "^#"; nslookup github.com 2>&1 | tail -3'
-            echo "== inside the container, who listens on 127.0.0.53?"
-            docker run --rm --network probe alpine:3.22 sh -c 'nslookup github.com 127.0.0.53 2>&1 | tail -3'
-          fi
-          echo "== iptables nat rules for 127.0.0.53 or DNS on the host"
-          sudo iptables -t nat -S | grep -iE "53|dns|127.0.0" | head -10 || true
