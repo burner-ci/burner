@@ -49,15 +49,9 @@ jobs:
           sudo ip link add burnertest0 type dummy
           sudo ip addr add 192.88.98.77/32 dev burnertest0
           sudo ip link set burnertest0 up
-      # Some of GitHub's Linux runners resolve names through an egress proxy:
-      # their /etc/resolv.conf, written and kept by repoint-resolv-conf, lists
-      # it, then Azure's 168.63.129.16. On them Docker sends a job's DNS from
-      # inside the job's network to an address burner's rule refuses on
-      # purpose, and no name resolves (seen 2026-12-02; not seen on a Linux
-      # machine with Docker 29.1 or 29.10). The service rewrites the file
-      # during a job, so on such a runner Docker itself is told to use
-      # systemd-resolved's stub, which it reaches through the host, as on the
-      # others, before the Docker tests (22 runs out of 22 on such runners).
+      # NOT READY: some of GitHub's Linux runners fail TestNetworkRule with
+      # names that don't resolve. The cause isn't established, and this step
+      # hasn't yet run on such a runner (pull request 19).
       - if: matrix.os == 'ubuntu-latest'
         name: the runner's resolver, as on most of GitHub's runners
         run: |
