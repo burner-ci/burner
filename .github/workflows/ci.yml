@@ -54,9 +54,10 @@ jobs:
       # it, then Azure's 168.63.129.16. On them Docker sends a job's DNS from
       # inside the job's network to an address burner's rule refuses on
       # purpose, and no name resolves (seen 2026-12-02; not seen on a Linux
-      # machine with Docker 29.1 or 29.10). On such a runner Docker is told to
-      # use systemd-resolved's stub, which it reaches through the host, as on
-      # the others, before the Docker tests.
+      # machine with Docker 29.1 or 29.10). The service rewrites the file
+      # during a job, so on such a runner Docker itself is told to use
+      # systemd-resolved's stub, which it reaches through the host, as on the
+      # others, before the Docker tests (22 runs out of 22 on such runners).
       - if: matrix.os == 'ubuntu-latest'
         name: the runner's resolver, as on most of GitHub's runners
         run: |
@@ -127,37 +128,3 @@ jobs:
             echo "installed from a tampered archive"; exit 1
           fi
           test ! -e "$RUNNER_TEMP/bin2/burner"
-
-  # TEMPORARY (removed before merging): the step above, proven on a proxy runner.
-  dns-proof:
-    strategy:
-      fail-fast: false
-      matrix:
-        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: the runner's resolver, as on most of GitHub's runners
-        run: |
-          grep -v '^#' /etc/resolv.conf | grep . || true
-          if grep -q repoint-resolv-conf /etc/resolv.conf; then
-            echo "an egress-proxy runner: Docker told to use systemd-resolved's stub"
-            sudo mkdir -p /etc/docker
-            [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json >/dev/null
-            jq '.dns = ["127.0.0.53"]' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
-            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-            sudo systemctl restart docker
-          fi
-      - name: the network test, and the resolver before and after it
-        run: |
-          grep nameserver /etc/resolv.conf; docker info --format '{{.ServerVersion}}'
-          code=0
-          go test -tags docker -count=2 -v -run 'TestNetworkRule$' ./internal/env/docker > net.log 2>&1 || code=$?
-          grep -E '^--- |real_test.go:30[0-9]' net.log || true
-          echo "after:"; grep nameserver /etc/resolv.conf
-          exit $code
